@@ -8,10 +8,16 @@ const statusEl = document.getElementById("status");
 const autoCollapseEl = document.getElementById("autoCollapse");
 const audibleIndicatorEl = document.getElementById("audibleIndicator");
 
+let flashTimer = null;
+
 function flash(msg, isError) {
+  if (flashTimer != null) {
+    clearTimeout(flashTimer);
+  }
   statusEl.style.color = isError ? "#a4262c" : "#126312";
   statusEl.textContent = msg;
-  setTimeout(() => {
+  flashTimer = setTimeout(() => {
+    flashTimer = null;
     statusEl.textContent = "";
   }, 2500);
 }
@@ -37,7 +43,11 @@ async function saveSettings(settings) {
 
 document.getElementById("regroup").addEventListener("click", async () => {
   try {
-    await browser.runtime.sendMessage({ type: "regroup-all" });
+    const res = await browser.runtime.sendMessage({ type: "regroup-all" });
+    if (res && res.ok === false) {
+      flash("Failed: " + res.error, true);
+      return;
+    }
     flash("Regrouping triggered.");
   } catch (e) {
     flash("Failed: " + e.message, true);

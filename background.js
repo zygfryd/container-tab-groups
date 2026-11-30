@@ -56,6 +56,7 @@ function withLock(label, fn) {
       return await fn();
     } catch (e) {
       log.error(`${label} failed:`, e);
+      throw e;
     }
   });
   // Swallow errors on the chain so one failure doesn't poison the queue.
@@ -433,7 +434,9 @@ function scheduleAudibleRefresh(groupId) {
   }
   const timer = setTimeout(() => {
     audibleRefreshTimers.delete(groupId);
-    withLock(`audible-refresh(${groupId})`, () => refreshGroupAudibleStateImpl(groupId));
+    withLock(`audible-refresh(${groupId})`, () => refreshGroupAudibleStateImpl(groupId)).catch(
+      () => {}
+    );
   }, AUDIBLE_REFRESH_DEBOUNCE_MS);
   audibleRefreshTimers.set(groupId, timer);
 }
@@ -471,7 +474,9 @@ function scheduleWindowAudibleRefresh(windowId) {
   }
   const timer = setTimeout(() => {
     windowAudibleRefreshTimers.delete(windowId);
-    withLock(`window-audible-refresh(${windowId})`, () => refreshWindowAudibleGroupsImpl(windowId));
+    withLock(`window-audible-refresh(${windowId})`, () =>
+      refreshWindowAudibleGroupsImpl(windowId)
+    ).catch(() => {});
   }, AUDIBLE_REFRESH_DEBOUNCE_MS);
   windowAudibleRefreshTimers.set(windowId, timer);
 }
@@ -738,7 +743,7 @@ browser.tabs.onAttached.addListener((tabId) => {
 // When the active tab changes, expand its container's group and collapse
 // the rest (if the setting is enabled).
 browser.tabs.onActivated.addListener(({ tabId, windowId }) => {
-  handleTabActivated(tabId, windowId);
+  handleTabActivated(tabId, windowId).catch(() => {});
 });
 
 // If the user removes a tab group manually, drop its cached entries so the
@@ -755,7 +760,7 @@ if (browser.tabGroups && browser.tabGroups.onRemoved) {
         }
       }
       if (changed) await saveGroupMap(persistedMap);
-    });
+    }).catch(() => {});
   });
 }
 
@@ -773,7 +778,7 @@ if (browser.windows && browser.windows.onRemoved) {
         }
       }
       if (changed) await saveGroupMap(persistedMap);
-    });
+    }).catch(() => {});
   });
 }
 
@@ -807,7 +812,9 @@ async function handleContainerUpdatedImpl(contextualIdentity) {
 }
 
 browser.contextualIdentities.onUpdated.addListener(({ contextualIdentity }) => {
-  withLock("contextualIdentities.onUpdated", () => handleContainerUpdatedImpl(contextualIdentity));
+  withLock("contextualIdentities.onUpdated", () =>
+    handleContainerUpdatedImpl(contextualIdentity)
+  ).catch(() => {});
 });
 
 // When a container is removed, drop its cached group entries under the lock.
@@ -822,5 +829,5 @@ browser.contextualIdentities.onRemoved.addListener(({ contextualIdentity }) => {
       }
     }
     if (changed) await saveGroupMap(persistedMap);
-  });
+  }).catch(() => {});
 });

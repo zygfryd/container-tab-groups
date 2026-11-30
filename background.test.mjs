@@ -242,6 +242,7 @@ function fixture({
   return {
     ...state,
     state,
+    browser,
     events,
     groupCalls,
     warnings,
@@ -717,4 +718,24 @@ test("regroupAllWindows reconciles auto-collapse against each window's active ta
   await f.run();
   assert.equal(f.groupFor(1).collapsed, false);
   assert.equal(f.groupFor(2).collapsed, true);
+});
+
+test("withLock propagates errors to regroup-all callers without poisoning the queue", async () => {
+  const f = fixture({
+    tabs: [{ id: 1, cookieStoreId: A }],
+  });
+  const origGetAll = f.browser.windows.getAll;
+  f.browser.windows.getAll = async () => {
+    throw new Error("storage failure");
+  };
+
+  const failRes = await f.events.runtimeOnMessage.emit({ type: "regroup-all" });
+  assert.equal(failRes.ok, false);
+  assert.match(failRes.error, /storage failure/);
+
+  // Queue must remain usable after a rejected task.
+  f.browser.windows.getAll = origGetAll;
+  const okRes = await f.events.runtimeOnMessage.emit({ type: "regroup-all" });
+  assert.equal(okRes.ok, true);
+  assert.equal(f.groupFor(1).title, "Client-A");
 });
