@@ -128,15 +128,25 @@ function mapContainerColor(containerColor) {
   return CONTAINER_COLOR_MAP[containerColor] || "grey";
 }
 
+function matchesContainerTitle(groupTitle, containerName) {
+  return groupTitle === containerName || groupTitle === `${containerName}${AUDIBLE_INDICATOR}`;
+}
+
+function isTabGrouped(tab) {
+  return typeof tab.groupId === "number" && tab.groupId !== TAB_GROUP_ID_NONE;
+}
+
 // ---------------------------------------------------------------------------
 // Group resolution
 // ---------------------------------------------------------------------------
 
 /**
- * Resolves the tab-group ID for a given (window, container) pair.
+ * Resolves the default container tab-group ID for a given (window, container) pair.
  * Group IDs can change across browser sessions, and titles are not unique.
- * Reuse a group only when all its tabs belong to this container, preferring
- * the cached group when it still passes that check.
+ * A group is only reused as a container's default group when:
+ *   1. All its tabs belong to this container, AND
+ *   2. Its title matches the container name (with optional " ♪"), so custom-named
+ *      manual groups are never adopted or overwritten.
  */
 async function resolveGroupId(windowId, identity, persistedMap) {
   const key = mapKey(windowId, identity.cookieStoreId);
@@ -152,7 +162,11 @@ async function resolveGroupId(windowId, identity, persistedMap) {
   if (cached != null) {
     try {
       const group = await browser.tabGroups.get(cached);
-      if (group.windowId === windowId && belongsToContainer(cached)) {
+      if (
+        group.windowId === windowId &&
+        belongsToContainer(cached) &&
+        matchesContainerTitle(group.title, identity.name)
+      ) {
         return cached;
       }
     } catch {
@@ -161,10 +175,13 @@ async function resolveGroupId(windowId, identity, persistedMap) {
     delete persistedMap[key];
   }
 
-  // Recover associations from the tabs themselves, even after a rename or
-  // cache reset. A matching title alone must never merge different containers.
+  // Recover default container group associations after a restart or cache reset.
+  // Require both container ownership and a matching default title so manual
+  // groups are never hijacked and same-named containers are never merged.
   const groups = await browser.tabGroups.query({ windowId });
-  const match = groups.find((group) => belongsToContainer(group.id));
+  const match = groups.find(
+    (group) => belongsToContainer(group.id) && matchesContainerTitle(group.title, identity.name)
+  );
   if (match) {
     persistedMap[key] = match.id;
     return match.id;
@@ -183,6 +200,7 @@ async function isGroupAudible(groupId) {
 
 async function applyGroupMetadata(groupId, identity) {
   let title = identity.name;
+  const color = mapContainerColor(identity.color);
   try {
     const settings = await loadSettings();
     if (settings.audibleIndicator) {
@@ -194,18 +212,23 @@ async function applyGroupMetadata(groupId, identity) {
   }
 
   try {
-    await browser.tabGroups.update(groupId, {
-      title,
-      color: mapContainerColor(identity.color),
-    });
+    const current = await browser.tabGroups.get(groupId);
+    if (current.title === title && current.color === color) return;
+  } catch {
+    // Fall through and let update handle/warn if the group vanished.
+  }
+
+  try {
+    await browser.tabGroups.update(groupId, { title, color });
   } catch (e) {
     log.warn("tabGroups.update failed:", e);
   }
 }
 
 /**
- * Adds the given tabs to the appropriate container group, creating it if
- * necessary. Returns the groupId used (or null if grouping was skipped).
+ * Adds the given ungrouped tabs to the appropriate default container group,
+ * creating it if necessary. Tabs already in any group (manual or container)
+ * are never moved out. Returns the groupId used (or null if skipped).
  */
 async function placeTabsInContainerGroup(windowId, cookieStoreId, tabIds, persistedMap) {
   if (!tabIds || tabIds.length === 0) return null;
@@ -217,11 +240,15 @@ async function placeTabsInContainerGroup(windowId, cookieStoreId, tabIds, persis
   let groupId = await resolveGroupId(windowId, identity, persistedMap);
 
   // Re-query the target window immediately before grouping so tabs that moved
-  // to another window, closed, were pinned, or changed container during earlier
-  // awaits are never reparented back or passed to tabs.group().
+  // to another window, closed, were pinned, entered a manual group, or changed
+  // container during earlier awaits are never moved or reparented.
   const currentWindowTabs = await browser.tabs.query({ windowId });
   const eligibleTabs = currentWindowTabs.filter(
-    (tab) => requestedIds.has(tab.id) && !tab.pinned && tab.cookieStoreId === cookieStoreId
+    (tab) =>
+      requestedIds.has(tab.id) &&
+      !tab.pinned &&
+      !isTabGrouped(tab) &&
+      tab.cookieStoreId === cookieStoreId
   );
   if (eligibleTabs.length === 0) return null;
 
@@ -236,18 +263,17 @@ async function placeTabsInContainerGroup(windowId, cookieStoreId, tabIds, persis
   }
 
   if (groupId == null) {
-    // Create a new group from these tabs in their current window.
+    // Create a new default group from these ungrouped tabs in their current window.
     groupId = await browser.tabs.group({
       tabIds: eligibleTabs.map((tab) => tab.id),
       createProperties: { windowId },
     });
     persistedMap[mapKey(windowId, cookieStoreId)] = groupId;
   } else {
-    // Only append tabs not already in the target group.
-    const toGroup = eligibleTabs.filter((tab) => tab.groupId !== groupId).map((tab) => tab.id);
-    if (toGroup.length > 0) {
-      await browser.tabs.group({ tabIds: toGroup, groupId });
-    }
+    await browser.tabs.group({
+      tabIds: eligibleTabs.map((tab) => tab.id),
+      groupId,
+    });
   }
 
   await applyGroupMetadata(groupId, identity);
@@ -261,10 +287,13 @@ async function placeTabsInContainerGroup(windowId, cookieStoreId, tabIds, persis
 async function groupTabsInWindow(windowId, persistedMap) {
   const tabs = await browser.tabs.query({ windowId });
 
-  // Bucket tabs by cookieStoreId. Skip pinned tabs (they live outside groups).
+  // Bucket only ungrouped, non-pinned container tabs. Tabs already inside any
+  // group (manual or container) are left untouched so manual groups are never
+  // emptied or deleted.
   const buckets = new Map();
   for (const tab of tabs) {
     if (tab.pinned) continue;
+    if (isTabGrouped(tab)) continue;
     if (!isContainerCookieStoreId(tab.cookieStoreId)) continue;
     if (!buckets.has(tab.cookieStoreId)) buckets.set(tab.cookieStoreId, []);
     buckets.get(tab.cookieStoreId).push(tab.id);
@@ -275,6 +304,54 @@ async function groupTabsInWindow(windowId, persistedMap) {
       await placeTabsInContainerGroup(windowId, cookieStoreId, tabIds, persistedMap);
     } catch (e) {
       log.error("failed to group container", cookieStoreId, "in window", windowId, e);
+    }
+  }
+}
+
+async function syncWindowMapEntries(windowId, persistedMap) {
+  let groups;
+  let tabs;
+  try {
+    [groups, tabs] = await Promise.all([
+      browser.tabGroups.query({ windowId }),
+      browser.tabs.query({ windowId }),
+    ]);
+  } catch {
+    return;
+  }
+
+  const groupById = new Map(groups.map((g) => [g.id, g]));
+  const prefix = `${windowId}::`;
+  for (const [key, gid] of Object.entries(persistedMap)) {
+    if (!key.startsWith(prefix)) continue;
+    const cookieStoreId = key.slice(prefix.length);
+    const group = groupById.get(gid);
+    const members = tabs.filter((tab) => tab.groupId === gid);
+    const identity = await getContainerIdentity(cookieStoreId);
+    const stillValid =
+      group &&
+      members.length > 0 &&
+      members.every((tab) => tab.cookieStoreId === cookieStoreId) &&
+      identity &&
+      matchesContainerTitle(group.title, identity.name);
+    if (!stillValid) {
+      delete persistedMap[key];
+    }
+  }
+
+  // Record restored default container groups in the cache (even when no
+  // ungrouped tabs need placement) so later container renames find them.
+  for (const group of groups) {
+    const members = tabs.filter((tab) => tab.groupId === group.id);
+    if (members.length === 0) continue;
+    const { cookieStoreId } = members[0];
+    if (!isContainerCookieStoreId(cookieStoreId)) continue;
+    if (!members.every((tab) => tab.cookieStoreId === cookieStoreId)) continue;
+    const key = mapKey(windowId, cookieStoreId);
+    if (persistedMap[key] != null) continue;
+    const identity = await getContainerIdentity(cookieStoreId);
+    if (identity && matchesContainerTitle(group.title, identity.name)) {
+      persistedMap[key] = group.id;
     }
   }
 }
@@ -292,6 +369,7 @@ async function regroupAllWindowsImpl() {
   for (const win of windows) {
     if (win.type !== "normal") continue;
     try {
+      await syncWindowMapEntries(win.id, persistedMap);
       await groupTabsInWindow(win.id, persistedMap);
       await reconcileAutoCollapseImpl(win.id);
     } catch (e) {
@@ -317,6 +395,7 @@ async function handleSingleTabImpl(tabId) {
     return;
   }
   if (!tab || tab.pinned) return;
+  if (isTabGrouped(tab)) return;
   if (!isContainerCookieStoreId(tab.cookieStoreId)) return;
 
   try {
@@ -456,11 +535,20 @@ async function getGroupContainerCookieStoreId(groupId) {
 }
 
 async function refreshGroupAudibleStateImpl(groupId) {
+  let group;
+  try {
+    group = await browser.tabGroups.get(groupId);
+  } catch {
+    return;
+  }
+
   const cookieStoreId = await getGroupContainerCookieStoreId(groupId);
   if (!cookieStoreId) return;
 
   const identity = await getContainerIdentity(cookieStoreId);
   if (!identity) return;
+
+  if (!matchesContainerTitle(group.title, identity.name)) return;
 
   await applyGroupMetadata(groupId, identity);
 }
@@ -746,10 +834,151 @@ browser.tabs.onActivated.addListener(({ tabId, windowId }) => {
   handleTabActivated(tabId, windowId).catch(() => {});
 });
 
+const GROUP_SYNC_DEBOUNCE_MS = 400;
+const groupSyncTimers = new Map();
+
+function scheduleGroupMetadataSync(groupId) {
+  if (groupId == null || groupId === TAB_GROUP_ID_NONE) return;
+  if (groupSyncTimers.has(groupId)) {
+    clearTimeout(groupSyncTimers.get(groupId));
+  }
+  const timer = setTimeout(() => {
+    groupSyncTimers.delete(groupId);
+    withLock(`group-sync(${groupId})`, () => refreshGroupAudibleStateImpl(groupId)).catch(() => {});
+  }, GROUP_SYNC_DEBOUNCE_MS);
+  groupSyncTimers.set(groupId, timer);
+}
+
+async function handleTabGroupUpdatedImpl(group) {
+  if (!group || group.id == null) return;
+
+  const persistedMap = await loadGroupMap();
+  let mapChanged = false;
+  let wasCachedForContainer = null;
+
+  // 1. If this group is currently mapped as a container's default group, verify
+  //    it still matches that container's name; otherwise detach it as a manual group.
+  for (const [key, gid] of Object.entries(persistedMap)) {
+    if (gid !== group.id) continue;
+    const [winIdStr, cookieStoreId] = key.split("::");
+    const identity = await getContainerIdentity(cookieStoreId);
+    const currentContainer = await getGroupContainerCookieStoreId(group.id);
+    const stillMatches =
+      winIdStr === String(group.windowId) &&
+      currentContainer === cookieStoreId &&
+      identity &&
+      matchesContainerTitle(group.title, identity.name);
+
+    if (!stillMatches) {
+      delete persistedMap[key];
+      mapChanged = true;
+      wasCachedForContainer = cookieStoreId;
+    } else {
+      wasCachedForContainer = cookieStoreId;
+    }
+  }
+
+  // 2. If not currently mapped, check whether the user renamed it back to its
+  //    container's name so it can regain its original default-group function.
+  const alreadyMapped = Object.values(persistedMap).includes(group.id);
+  let adopted = false;
+  if (!alreadyMapped) {
+    const cookieStoreId = await getGroupContainerCookieStoreId(group.id);
+    if (cookieStoreId) {
+      const identity = await getContainerIdentity(cookieStoreId);
+      if (identity && matchesContainerTitle(group.title, identity.name)) {
+        const key = mapKey(group.windowId, cookieStoreId);
+        const existingId = persistedMap[key];
+        let hasOtherValidDefault = false;
+        if (existingId != null && existingId !== group.id) {
+          try {
+            const existingGroup = await browser.tabGroups.get(existingId);
+            const existingContainer = await getGroupContainerCookieStoreId(existingId);
+            hasOtherValidDefault =
+              existingGroup.windowId === group.windowId &&
+              existingContainer === cookieStoreId &&
+              matchesContainerTitle(existingGroup.title, identity.name);
+          } catch {
+            hasOtherValidDefault = false;
+          }
+        }
+        if (!hasOtherValidDefault) {
+          persistedMap[key] = group.id;
+          mapChanged = true;
+          adopted = true;
+        }
+      }
+    }
+  }
+
+  if (mapChanged) {
+    await saveGroupMap(persistedMap);
+  }
+
+  // Sync color and audible " ♪" after typing settles (debounced so live
+  // keystrokes in Firefox's tab-group rename UI are never interrupted).
+  if (adopted || (mapChanged && wasCachedForContainer != null) || groupSyncTimers.has(group.id)) {
+    scheduleGroupMetadataSync(group.id);
+  }
+}
+
+async function handleTabGroupMovedImpl(group) {
+  if (!group || group.id == null) return;
+  const persistedMap = await loadGroupMap();
+  let changed = false;
+  let movedCookieStoreId = null;
+
+  for (const [key, gid] of Object.entries(persistedMap)) {
+    if (gid !== group.id) continue;
+    const [winIdStr, cookieStoreId] = key.split("::");
+    if (winIdStr !== String(group.windowId)) {
+      delete persistedMap[key];
+      changed = true;
+      movedCookieStoreId = cookieStoreId;
+    }
+  }
+
+  if (movedCookieStoreId) {
+    const destKey = mapKey(group.windowId, movedCookieStoreId);
+    if (persistedMap[destKey] == null) {
+      const currentContainer = await getGroupContainerCookieStoreId(group.id);
+      const identity = await getContainerIdentity(movedCookieStoreId);
+      if (
+        currentContainer === movedCookieStoreId &&
+        identity &&
+        matchesContainerTitle(group.title, identity.name)
+      ) {
+        persistedMap[destKey] = group.id;
+        changed = true;
+      }
+    }
+  }
+
+  if (changed) {
+    await saveGroupMap(persistedMap);
+  }
+}
+
+if (browser.tabGroups && browser.tabGroups.onUpdated) {
+  browser.tabGroups.onUpdated.addListener((group) => {
+    withLock("tabGroups.onUpdated", () => handleTabGroupUpdatedImpl(group)).catch(() => {});
+  });
+}
+
+if (browser.tabGroups && browser.tabGroups.onMoved) {
+  browser.tabGroups.onMoved.addListener((group) => {
+    withLock("tabGroups.onMoved", () => handleTabGroupMovedImpl(group)).catch(() => {});
+  });
+}
+
 // If the user removes a tab group manually, drop its cached entries so the
 // next pass recreates the group cleanly instead of pointing at a dead id.
 if (browser.tabGroups && browser.tabGroups.onRemoved) {
   browser.tabGroups.onRemoved.addListener((group) => {
+    if (groupSyncTimers.has(group.id)) {
+      clearTimeout(groupSyncTimers.get(group.id));
+      groupSyncTimers.delete(group.id);
+    }
     withLock("tabGroups.onRemoved", async () => {
       const persistedMap = await loadGroupMap();
       let changed = false;
@@ -782,10 +1011,14 @@ if (browser.windows && browser.windows.onRemoved) {
   });
 }
 
-// When containers are renamed/recolored, refresh metadata of matching groups
-// verified by actual tab ownership rather than trusting cached group IDs.
+// When containers are renamed/recolored, refresh metadata of the container's
+// managed default group only (verified by actual tab ownership) so custom-named
+// manual groups keep their own title and color.
 async function handleContainerUpdatedImpl(contextualIdentity) {
+  const persistedMap = await loadGroupMap();
   const windows = await browser.windows.getAll();
+  let mapChanged = false;
+
   for (const win of windows) {
     if (win.type !== "normal") continue;
     let groups;
@@ -799,15 +1032,47 @@ async function handleContainerUpdatedImpl(contextualIdentity) {
       log.warn("failed to query window groups for container update:", win.id, e);
       continue;
     }
-    for (const group of groups) {
-      const members = tabs.filter((tab) => tab.groupId === group.id);
-      if (
+
+    const belongsToContainer = (groupId) => {
+      const members = tabs.filter((tab) => tab.groupId === groupId);
+      return (
         members.length > 0 &&
         members.every((tab) => tab.cookieStoreId === contextualIdentity.cookieStoreId)
-      ) {
-        await applyGroupMetadata(group.id, contextualIdentity);
+      );
+    };
+
+    const key = mapKey(win.id, contextualIdentity.cookieStoreId);
+    let targetGroup = null;
+    const cached = persistedMap[key];
+    if (cached != null) {
+      const candidate = groups.find((g) => g.id === cached);
+      if (candidate && belongsToContainer(candidate.id)) {
+        targetGroup = candidate;
+      } else {
+        delete persistedMap[key];
+        mapChanged = true;
       }
     }
+
+    // If not cached (e.g. after cache reset on a color-only change), only adopt
+    // a group whose title already matches this container's name.
+    if (!targetGroup) {
+      targetGroup = groups.find(
+        (g) => belongsToContainer(g.id) && matchesContainerTitle(g.title, contextualIdentity.name)
+      );
+      if (targetGroup) {
+        persistedMap[key] = targetGroup.id;
+        mapChanged = true;
+      }
+    }
+
+    if (targetGroup) {
+      await applyGroupMetadata(targetGroup.id, contextualIdentity);
+    }
+  }
+
+  if (mapChanged) {
+    await saveGroupMap(persistedMap);
   }
 }
 

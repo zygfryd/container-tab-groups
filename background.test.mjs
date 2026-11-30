@@ -61,6 +61,8 @@ function fixture({
     tabsOnDetached: makeEvent(),
     tabsOnAttached: makeEvent(),
     tabsOnActivated: makeEvent(),
+    tabGroupsOnUpdated: makeEvent(),
+    tabGroupsOnMoved: makeEvent(),
     tabGroupsOnRemoved: makeEvent(),
     windowsOnRemoved: makeEvent(),
     runtimeOnInstalled: makeEvent(),
@@ -198,6 +200,8 @@ function fixture({
         assert.ok(group, "Updated group exists");
         Object.assign(group, changes);
       },
+      onUpdated: events.tabGroupsOnUpdated,
+      onMoved: events.tabGroupsOnMoved,
       onRemoved: events.tabGroupsOnRemoved,
     },
     windows: {
@@ -306,29 +310,29 @@ test("rejects a cached group ID now belonging to another container", async () =>
   assert.equal(f.state.storage.containerGroupMap[`1::${A}`], f.groupFor(2).id);
 });
 
-test("regroup repairs a mixed group and conflicting cached entries", async () => {
+test("regroup leaves mixed manual groups intact while clearing conflicting cached entries", async () => {
   const f = fixture({
     tabs: [
       { id: 1, cookieStoreId: A, groupId: 10 },
       { id: 2, cookieStoreId: B, groupId: 10 },
+      { id: 3, cookieStoreId: A },
     ],
-    groups: [{ id: 10, title: "Client-B" }],
+    groups: [{ id: 10, title: "Shared Research" }],
     map: { [`1::${A}`]: 10, [`1::${B}`]: 10 },
   });
   await f.run();
-  assert.notEqual(f.groupFor(1).id, f.groupFor(2).id);
-  assert.equal(f.groupFor(1).title, "Client-A");
-  assert.equal(f.groupFor(2).title, "Client-B");
-  const ids = f.state.tabs.map((tab) => tab.groupId);
-  await f.run();
-  assert.deepEqual(
-    f.state.tabs.map((tab) => tab.groupId),
-    ids
-  );
+  // Existing tabs in the mixed manual group stay in group 10 and are never moved out.
+  assert.equal(f.groupFor(1).id, 10);
+  assert.equal(f.groupFor(2).id, 10);
+  assert.equal(f.groupFor(1).title, "Shared Research");
+  // Conflicting cached entries are cleared and the ungrouped container A tab gets its own group.
+  assert.notEqual(f.groupFor(3).id, 10);
+  assert.equal(f.groupFor(3).title, "Client-A");
+  assert.equal(f.state.storage.containerGroupMap[`1::${B}`], undefined);
 });
 
-for (const title of ["Old name", "Client-A ♪"]) {
-  test(`recovers a container's group without cache, title: ${title}`, async () => {
+for (const title of ["Client-A", "Client-A ♪"]) {
+  test(`recovers a container's default group without cache, title: ${title}`, async () => {
     const f = fixture({
       tabs: [
         { id: 1, cookieStoreId: A, groupId: 10 },
@@ -341,6 +345,22 @@ for (const title of ["Old name", "Client-A ♪"]) {
     assert.equal(f.groupFor(2).title, "Client-A");
   });
 }
+
+test("does not hijack a custom-named manual group containing tabs from the same container", async () => {
+  const f = fixture({
+    tabs: [
+      { id: 1, cookieStoreId: A, groupId: 10 },
+      { id: 2, cookieStoreId: A },
+    ],
+    groups: [{ id: 10, title: "Sprint Planning", color: "purple" }],
+  });
+  await f.run("handleSingleTab(2)");
+  assert.equal(f.groupFor(1).id, 10);
+  assert.equal(f.groupFor(1).title, "Sprint Planning");
+  assert.equal(f.groupFor(1).color, "purple");
+  assert.notEqual(f.groupFor(2).id, 10);
+  assert.equal(f.groupFor(2).title, "Client-A");
+});
 
 test("does not adopt another container's group with a matching title", async () => {
   const f = fixture({
@@ -466,7 +486,7 @@ test("regroup skips redundant tabs.group calls when tabs are already in their gr
       { id: 1, cookieStoreId: A, groupId: 10 },
       { id: 2, cookieStoreId: A, groupId: 10 },
     ],
-    groups: [{ id: 10, title: "Old name" }],
+    groups: [{ id: 10, title: "Client-A", color: "red" }],
     map: { [`1::${A}`]: 10 },
   });
   await f.run();
@@ -505,20 +525,24 @@ test("audible refresh still works when containerGroupMap is empty and skips non-
   assert.equal(f.groupFor(2).title, "My Manual Group");
 });
 
-test("contextualIdentities.onUpdated updates matching groups without cache and ignores stale cached IDs", async () => {
+test("contextualIdentities.onUpdated updates only the container's default group, leaving manual groups and stale IDs alone", async () => {
   const f = fixture({
     windows: [{ id: 3, type: "normal" }],
     tabs: [
       { id: 1, windowId: 3, cookieStoreId: A, groupId: 10 },
       { id: 2, windowId: 3, cookieStoreId: B, groupId: 5 },
+      { id: 3, windowId: 3, cookieStoreId: A, groupId: 20 },
     ],
     groups: [
       { id: 10, windowId: 3, title: "Client-A", color: "red" },
       { id: 5, windowId: 3, title: "Client-B", color: "blue" },
+      { id: 20, windowId: 3, title: "Sprint Planning", color: "purple" },
     ],
-    // Stale entry claims container A owns groupId 5 (now belonging to B), and group 10 isn't cached.
+    // Stale window 1 entry claims container A owns groupId 5 (now belonging to B);
+    // startup regroup recovers window 3's default group 10 without touching group 20.
     map: { [`1::${A}`]: 5 },
   });
+  await f.run();
   await f.events.contextualIdentitiesOnUpdated.emit({
     contextualIdentity: { cookieStoreId: A, name: "Renamed-A", color: "green" },
   });
@@ -527,6 +551,8 @@ test("contextualIdentities.onUpdated updates matching groups without cache and i
   assert.equal(f.groupFor(1).color, "green");
   assert.equal(f.groupFor(2).title, "Client-B");
   assert.equal(f.groupFor(2).color, "blue");
+  assert.equal(f.groupFor(3).title, "Sprint Planning");
+  assert.equal(f.groupFor(3).color, "purple");
 });
 
 test("regroup and windows.onRemoved prune stale closed-window map entries", async () => {
@@ -738,4 +764,121 @@ test("withLock propagates errors to regroup-all callers without poisoning the qu
   const okRes = await f.events.runtimeOnMessage.emit({ type: "regroup-all" });
   assert.equal(okRes.ok, true);
   assert.equal(f.groupFor(1).title, "Client-A");
+});
+
+test("manual groups with container tabs are never emptied or deleted by regroup or new tabs", async () => {
+  const f = fixture({
+    tabs: [
+      { id: 1, cookieStoreId: A, groupId: 10 },
+      { id: 2, cookieStoreId: A, groupId: 20 },
+      { id: 3, cookieStoreId: A, groupId: 20 },
+      { id: 4, cookieStoreId: A, groupId: -1 },
+    ],
+    groups: [
+      { id: 10, title: "Client-A", color: "red" },
+      { id: 20, title: "Sprint", color: "purple" },
+    ],
+    map: { [`1::${A}`]: 10 },
+  });
+  await f.run();
+  // Tabs 2 & 3 stay in manual group 20; ungrouped tab 4 goes into default group 10.
+  assert.equal(f.groupFor(1).id, 10);
+  assert.equal(f.groupFor(2).id, 20);
+  assert.equal(f.groupFor(3).id, 20);
+  assert.equal(f.groupFor(2).title, "Sprint");
+  assert.equal(f.groupFor(4).id, 10);
+
+  // A new tab opened directly inside manual group 20 (e.g. "New tab in group") stays there.
+  const tabInManualGroup = { id: 5, windowId: 1, cookieStoreId: A, groupId: 20, pinned: false };
+  f.state.tabs.push(tabInManualGroup);
+  await f.run("handleSingleTab(5)");
+  assert.equal(f.groupFor(5).id, 20);
+});
+
+test("renaming a default group detaches it, and renaming it back restores its original default-group function", async () => {
+  const f = fixture({
+    tabs: [{ id: 1, cookieStoreId: A, groupId: 10 }],
+    groups: [{ id: 10, title: "Client-A", color: "red" }],
+    map: { [`1::${A}`]: 10 },
+  });
+
+  // 1. User renames default group 10 to "Sprint" and changes its color to purple.
+  f.state.groups[0].title = "Sprint";
+  f.state.groups[0].color = "purple";
+  await f.events.tabGroupsOnUpdated.emit({ ...f.state.groups[0] });
+  await f.drain();
+  await f.flushTimers();
+  assert.equal(f.state.storage.containerGroupMap[`1::${A}`], undefined);
+  assert.equal(f.groupFor(1).title, "Sprint");
+  assert.equal(f.groupFor(1).color, "purple");
+
+  // 2. While detached, container renames do not overwrite "Sprint".
+  await f.events.contextualIdentitiesOnUpdated.emit({
+    contextualIdentity: { cookieStoreId: A, name: "Client-A", color: "orange" },
+  });
+  await f.drain();
+  assert.equal(f.groupFor(1).title, "Sprint");
+  assert.equal(f.groupFor(1).color, "purple");
+
+  // 3. User renames group 10 back to "Client-A": it immediately regains default-group ownership.
+  f.state.groups[0].title = "Client-A";
+  await f.events.tabGroupsOnUpdated.emit({ ...f.state.groups[0] });
+  await f.drain();
+  assert.equal(f.state.storage.containerGroupMap[`1::${A}`], 10);
+
+  // After debounce settles, its container color is restored.
+  await f.flushTimers();
+  assert.equal(f.groupFor(1).color, "red");
+
+  // 4. New ungrouped container A tabs go back into group 10.
+  f.state.tabs.push({ id: 2, windowId: 1, cookieStoreId: A, groupId: -1, pinned: false });
+  await f.run("handleSingleTab(2)");
+  assert.equal(f.groupFor(2).id, 10);
+
+  // 5. Future container renames update group 10 again.
+  await f.events.contextualIdentitiesOnUpdated.emit({
+    contextualIdentity: { cookieStoreId: A, name: "Renamed-A", color: "green" },
+  });
+  await f.drain();
+  assert.equal(f.groupFor(1).title, "Renamed-A");
+  assert.equal(f.groupFor(1).color, "green");
+});
+
+test("live typing past a container name does not flash color or overwrite the title", async () => {
+  const f = fixture({
+    tabs: [{ id: 1, cookieStoreId: A, groupId: 10 }],
+    groups: [{ id: 10, title: "Sprint", color: "purple" }],
+    map: {},
+  });
+
+  // User types "Client-A" on their way to typing "Client-A 2".
+  f.state.groups[0].title = "Client-A";
+  await f.events.tabGroupsOnUpdated.emit({ ...f.state.groups[0] });
+  await f.drain();
+  assert.equal(f.groupFor(1).color, "purple");
+
+  // Next keystrokes continue past the container name before debounce fires.
+  f.state.groups[0].title = "Client-A 2";
+  await f.events.tabGroupsOnUpdated.emit({ ...f.state.groups[0] });
+  await f.drain();
+  await f.flushTimers();
+
+  assert.equal(f.state.storage.containerGroupMap[`1::${A}`], undefined);
+  assert.equal(f.groupFor(1).title, "Client-A 2");
+  assert.equal(f.groupFor(1).color, "purple");
+});
+
+test("tabGroups.onMoved updates containerGroupMap when a default group moves across windows", async () => {
+  const f = fixture({
+    windows: [
+      { id: 1, type: "normal" },
+      { id: 2, type: "normal" },
+    ],
+    tabs: [{ id: 1, windowId: 2, cookieStoreId: A, groupId: 10 }],
+    groups: [{ id: 10, windowId: 2, title: "Client-A", color: "red" }],
+    map: { [`1::${A}`]: 10 },
+  });
+  await f.events.tabGroupsOnMoved.emit({ ...f.state.groups[0] });
+  await f.drain();
+  assert.deepEqual(f.state.storage.containerGroupMap, { [`2::${A}`]: 10 });
 });
