@@ -161,7 +161,7 @@ function fixture({
         groupCalls.push({ tabIds: [...tabIds], groupId, createProperties });
         if (groupId == null) {
           groupId = nextGroupId++;
-          state.groups.push({ id: groupId, windowId: createProperties.windowId });
+          state.groups.push({ id: groupId, windowId: createProperties.windowId, collapsed: false });
         }
         const group = state.groups.find((item) => item.id === groupId);
         assert.ok(group, "Target group exists");
@@ -665,4 +665,56 @@ test("toggle-mute falls back to the active tab when nothing is audible or extens
   await f.run("toggleMuteOnAudibleTab()");
   assert.equal(f.state.tabs.find((t) => t.id === 1).mutedInfo.muted, true);
   assert.equal(f.state.tabs.find((t) => t.id === 2).mutedInfo.muted, false);
+});
+
+test("opening a new active tab in a collapsed container group expands that group after debounce", async () => {
+  const f = fixture({
+    tabs: [
+      { id: 1, cookieStoreId: A, groupId: 10, active: false },
+      { id: 2, cookieStoreId: B, groupId: 20, active: false },
+      // Newly created foreground tab in container B, not yet grouped.
+      { id: 3, cookieStoreId: B, groupId: -1, active: true },
+    ],
+    groups: [
+      { id: 10, title: "Client-A", collapsed: false },
+      { id: 20, title: "Client-B", collapsed: true },
+    ],
+  });
+  await f.events.tabsOnCreated.emit(f.state.tabs[2]);
+  await f.events.tabsOnActivated.emit({ tabId: 3, windowId: 1 });
+  await f.drain();
+  // Before debounce fires, both groups were collapsed because tab 3 had groupId -1.
+  assert.equal(f.groupFor(1).collapsed, true);
+  assert.equal(f.groupFor(2).collapsed, true);
+
+  // Once debounce places tab 3 into group 20, group 20 expands while group 10 stays collapsed.
+  await f.flushTimers();
+  assert.equal(f.groupFor(3).id, 20);
+  assert.equal(f.groupFor(3).collapsed, false);
+  assert.equal(f.groupFor(1).collapsed, true);
+});
+
+test("opening a background tab in a new container auto-collapses the newly created group", async () => {
+  const f = fixture({
+    tabs: [
+      { id: 1, cookieStoreId: A, groupId: 10, active: true },
+      { id: 2, cookieStoreId: B, groupId: -1, active: false },
+    ],
+    groups: [{ id: 10, title: "Client-A", collapsed: false }],
+  });
+  await f.run("handleSingleTab(2)");
+  assert.equal(f.groupFor(1).collapsed, false);
+  assert.equal(f.groupFor(2).collapsed, true);
+});
+
+test("regroupAllWindows reconciles auto-collapse against each window's active tab", async () => {
+  const f = fixture({
+    tabs: [
+      { id: 1, cookieStoreId: A, active: true },
+      { id: 2, cookieStoreId: B, active: false },
+    ],
+  });
+  await f.run();
+  assert.equal(f.groupFor(1).collapsed, false);
+  assert.equal(f.groupFor(2).collapsed, true);
 });

@@ -292,6 +292,7 @@ async function regroupAllWindowsImpl() {
     if (win.type !== "normal") continue;
     try {
       await groupTabsInWindow(win.id, persistedMap);
+      await reconcileAutoCollapseImpl(win.id);
     } catch (e) {
       log.error("failed in window", win.id, e);
     }
@@ -325,8 +326,16 @@ async function handleSingleTabImpl(tabId) {
   }
 
   const persistedMap = await loadGroupMap();
-  await placeTabsInContainerGroup(tab.windowId, tab.cookieStoreId, [tab.id], persistedMap);
+  const groupId = await placeTabsInContainerGroup(
+    tab.windowId,
+    tab.cookieStoreId,
+    [tab.id],
+    persistedMap
+  );
   await saveGroupMap(persistedMap);
+  if (groupId != null) {
+    await reconcileAutoCollapseImpl(tab.windowId);
+  }
 }
 
 function handleSingleTab(tabId) {
@@ -362,6 +371,27 @@ async function collapseInactiveGroupsImpl(windowId, keepExpandedGroupId) {
       log.warn("failed to set collapsed on group", g.id, e);
     }
   }
+}
+
+async function reconcileAutoCollapseImpl(windowId) {
+  const settings = await loadSettings();
+  if (!settings.autoCollapseInactiveGroups) return;
+
+  let activeTabs;
+  try {
+    activeTabs = await browser.tabs.query({ windowId, active: true });
+  } catch {
+    return;
+  }
+  const activeTab = activeTabs && activeTabs[0];
+  if (!activeTab) return;
+
+  const activeGroupId =
+    typeof activeTab.groupId === "number" && activeTab.groupId !== TAB_GROUP_ID_NONE
+      ? activeTab.groupId
+      : null;
+
+  await collapseInactiveGroupsImpl(windowId, activeGroupId);
 }
 
 async function handleTabActivatedImpl(tabId, windowId) {
