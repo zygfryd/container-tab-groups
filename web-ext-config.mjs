@@ -18,10 +18,11 @@ export default {
     "node_modules",
     "web-ext-artifacts",
     "CHANGELOG.md",
-    // Local secrets - MUST never end up in the signed package.
+    // Local secrets and signing state - MUST never end up in the signed package.
     ".env",
     ".env.*",
     ".env.example",
+    ".amo-upload-uuid",
   ],
   build: {
     overwriteDest: true,
