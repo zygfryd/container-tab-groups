@@ -31,7 +31,37 @@ function fixture({
         })),
     storage: { containerGroupMap: structuredClone(map) },
   };
-  const event = { addListener() {} };
+  const makeEvent = () => {
+    const listeners = [];
+    return {
+      listeners,
+      addListener(fn, filter) {
+        listeners.push({ fn, filter });
+      },
+      async emit(...args) {
+        let lastResult;
+        for (const { fn } of listeners) {
+          const res = await fn(...args);
+          if (res !== undefined) lastResult = res;
+        }
+        return lastResult;
+      },
+    };
+  };
+  const events = {
+    contextualIdentitiesOnUpdated: makeEvent(),
+    contextualIdentitiesOnRemoved: makeEvent(),
+    tabsOnCreated: makeEvent(),
+    tabsOnUpdated: makeEvent(),
+    tabsOnAttached: makeEvent(),
+    tabsOnActivated: makeEvent(),
+    tabGroupsOnRemoved: makeEvent(),
+    windowsOnRemoved: makeEvent(),
+    runtimeOnInstalled: makeEvent(),
+    runtimeOnStartup: makeEvent(),
+    runtimeOnMessage: makeEvent(),
+    commandsOnCommand: makeEvent(),
+  };
   const errors = [];
   const warnings = [];
   const groupCalls = [];
@@ -45,6 +75,9 @@ function fixture({
         async set(value) {
           Object.assign(state.storage, structuredClone(value));
         },
+        async remove(key) {
+          delete state.storage[key];
+        },
       },
     },
     contextualIdentities: {
@@ -56,8 +89,8 @@ function fixture({
         if (!identity) throw new Error("Unknown container");
         return { ...identity };
       },
-      onUpdated: event,
-      onRemoved: event,
+      onUpdated: events.contextualIdentitiesOnUpdated,
+      onRemoved: events.contextualIdentitiesOnRemoved,
     },
     tabs: {
       async query(query) {
@@ -90,10 +123,10 @@ function fixture({
         );
         return groupId;
       },
-      onCreated: event,
-      onUpdated: event,
-      onAttached: event,
-      onActivated: event,
+      onCreated: events.tabsOnCreated,
+      onUpdated: events.tabsOnUpdated,
+      onAttached: events.tabsOnAttached,
+      onActivated: events.tabsOnActivated,
     },
     tabGroups: {
       async get(id) {
@@ -109,7 +142,7 @@ function fixture({
         assert.ok(group, "Updated group exists");
         Object.assign(group, changes);
       },
-      onRemoved: event,
+      onRemoved: events.tabGroupsOnRemoved,
     },
     windows: {
       async get(id) {
@@ -120,9 +153,14 @@ function fixture({
       async getAll() {
         return state.windows.map((win) => ({ ...win }));
       },
+      onRemoved: events.windowsOnRemoved,
     },
-    runtime: { onInstalled: event, onStartup: event, onMessage: event },
-    commands: { onCommand: event },
+    runtime: {
+      onInstalled: events.runtimeOnInstalled,
+      onStartup: events.runtimeOnStartup,
+      onMessage: events.runtimeOnMessage,
+    },
+    commands: { onCommand: events.commandsOnCommand },
   };
   const context = vm.createContext({
     browser,
@@ -138,8 +176,14 @@ function fixture({
   return {
     ...state,
     state,
+    events,
     groupCalls,
     warnings,
+    errors,
+    async drain() {
+      await vm.runInContext("opChain", context);
+      assert.deepEqual(errors, [], "Background operations must succeed");
+    },
     async run(code = "regroupAllWindows()") {
       await vm.runInContext(code, context);
       assert.deepEqual(errors, [], "Background operations must succeed");
@@ -354,4 +398,86 @@ test("regroup skips redundant tabs.group calls when tabs are already in their gr
   await f.run();
   assert.equal(f.groupCalls.length, 0);
   assert.equal(f.groupFor(1).title, "Client-A");
+});
+
+test("audible refresh ignores stale cross-session map collision and derives container from tabs", async () => {
+  const f = fixture({
+    windows: [{ id: 3, type: "normal" }],
+    tabs: [{ id: 1, windowId: 3, cookieStoreId: B, groupId: 5, audible: true }],
+    groups: [{ id: 5, windowId: 3, title: "Client-B", color: "blue" }],
+    // Stale window 1 entry for container A shares groupId 5 and precedes window 3's entry.
+    map: { [`1::${A}`]: 5, [`3::${B}`]: 5 },
+  });
+  await f.run("refreshGroupAudibleStateImpl(5)");
+  assert.equal(f.groupFor(1).title, "Client-B ♪");
+  assert.equal(f.groupFor(1).color, "blue");
+});
+
+test("audible refresh still works when containerGroupMap is empty and skips non-container groups", async () => {
+  const f = fixture({
+    tabs: [
+      { id: 1, cookieStoreId: A, groupId: 10, audible: true },
+      { id: 2, cookieStoreId: "firefox-default", groupId: 20, audible: true },
+    ],
+    groups: [
+      { id: 10, title: "Client-A", color: "red" },
+      { id: 20, title: "My Manual Group", color: "grey" },
+    ],
+    map: {},
+  });
+  await f.run("refreshGroupAudibleStateImpl(10)");
+  await f.run("refreshGroupAudibleStateImpl(20)");
+  assert.equal(f.groupFor(1).title, "Client-A ♪");
+  assert.equal(f.groupFor(2).title, "My Manual Group");
+});
+
+test("contextualIdentities.onUpdated updates matching groups without cache and ignores stale cached IDs", async () => {
+  const f = fixture({
+    windows: [{ id: 3, type: "normal" }],
+    tabs: [
+      { id: 1, windowId: 3, cookieStoreId: A, groupId: 10 },
+      { id: 2, windowId: 3, cookieStoreId: B, groupId: 5 },
+    ],
+    groups: [
+      { id: 10, windowId: 3, title: "Client-A", color: "red" },
+      { id: 5, windowId: 3, title: "Client-B", color: "blue" },
+    ],
+    // Stale entry claims container A owns groupId 5 (now belonging to B), and group 10 isn't cached.
+    map: { [`1::${A}`]: 5 },
+  });
+  await f.events.contextualIdentitiesOnUpdated.emit({
+    contextualIdentity: { cookieStoreId: A, name: "Renamed-A", color: "green" },
+  });
+  await f.drain();
+  assert.equal(f.groupFor(1).title, "Renamed-A");
+  assert.equal(f.groupFor(1).color, "green");
+  assert.equal(f.groupFor(2).title, "Client-B");
+  assert.equal(f.groupFor(2).color, "blue");
+});
+
+test("regroup and windows.onRemoved prune stale closed-window map entries", async () => {
+  const f = fixture({
+    windows: [{ id: 2, type: "normal" }],
+    tabs: [{ id: 1, windowId: 2, cookieStoreId: A, groupId: 10 }],
+    groups: [{ id: 10, windowId: 2, title: "Client-A" }],
+    map: { [`1::${A}`]: 5, [`2::${A}`]: 10 },
+  });
+  await f.run();
+  assert.deepEqual(f.state.storage.containerGroupMap, { [`2::${A}`]: 10 });
+
+  await f.events.windowsOnRemoved.emit(2);
+  await f.drain();
+  assert.deepEqual(f.state.storage.containerGroupMap, {});
+});
+
+test("reset-cache message clears containerGroupMap under the lock", async () => {
+  const f = fixture({
+    tabs: [{ id: 1, cookieStoreId: A, groupId: 10 }],
+    groups: [{ id: 10, title: "Client-A" }],
+    map: { [`1::${A}`]: 10 },
+  });
+  const res = await f.events.runtimeOnMessage.emit({ type: "reset-cache" });
+  await f.drain();
+  assert.equal(res.ok, true);
+  assert.equal(f.state.storage.containerGroupMap, undefined);
 });

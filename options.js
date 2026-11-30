@@ -46,7 +46,11 @@ document.getElementById("regroup").addEventListener("click", async () => {
 
 document.getElementById("reset").addEventListener("click", async () => {
   try {
-    await browser.storage.local.remove("containerGroupMap");
+    const res = await browser.runtime.sendMessage({ type: "reset-cache" });
+    if (res && res.ok === false) {
+      flash("Failed: " + res.error, true);
+      return;
+    }
     flash("Cached mapping cleared.");
   } catch (e) {
     flash("Failed: " + e.message, true);

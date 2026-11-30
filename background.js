@@ -281,6 +281,13 @@ async function groupTabsInWindow(windowId, persistedMap) {
 async function regroupAllWindowsImpl() {
   const persistedMap = await loadGroupMap();
   const windows = await browser.windows.getAll();
+  const openWindowIds = new Set(windows.map((win) => String(win.id)));
+  for (const key of Object.keys(persistedMap)) {
+    const winId = key.split("::")[0];
+    if (!openWindowIds.has(winId)) {
+      delete persistedMap[key];
+    }
+  }
   for (const win of windows) {
     if (win.type !== "normal") continue;
     try {
@@ -401,19 +408,22 @@ function scheduleAudibleRefresh(groupId) {
   audibleRefreshTimers.set(groupId, timer);
 }
 
-function findCookieStoreIdForGroup(groupId, persistedMap) {
-  for (const [key, gid] of Object.entries(persistedMap)) {
-    if (gid === groupId) {
-      const parts = key.split("::");
-      return parts[1] || null;
-    }
+async function getGroupContainerCookieStoreId(groupId) {
+  let tabs;
+  try {
+    tabs = await browser.tabs.query({ groupId });
+  } catch {
+    return null;
   }
-  return null;
+  if (!tabs || tabs.length === 0) return null;
+  const { cookieStoreId } = tabs[0];
+  if (!isContainerCookieStoreId(cookieStoreId)) return null;
+  if (!tabs.every((tab) => tab.cookieStoreId === cookieStoreId)) return null;
+  return cookieStoreId;
 }
 
 async function refreshGroupAudibleStateImpl(groupId) {
-  const persistedMap = await loadGroupMap();
-  const cookieStoreId = findCookieStoreIdForGroup(groupId, persistedMap);
+  const cookieStoreId = await getGroupContainerCookieStoreId(groupId);
   if (!cookieStoreId) return;
 
   const identity = await getContainerIdentity(cookieStoreId);
@@ -494,6 +504,13 @@ browser.runtime.onMessage.addListener((message) => {
       .then(() => ({ ok: true }))
       .catch((e) => ({ ok: false, error: String(e) }));
   }
+  if (message && message.type === "reset-cache") {
+    return withLock("reset-cache", async () => {
+      await browser.storage.local.remove(STORAGE_KEY);
+    })
+      .then(() => ({ ok: true }))
+      .catch((e) => ({ ok: false, error: String(e) }));
+  }
   return undefined;
 });
 
@@ -560,26 +577,60 @@ if (browser.tabGroups && browser.tabGroups.onRemoved) {
   });
 }
 
-// When containers are renamed/recolored, refresh metadata of matching groups.
-browser.contextualIdentities.onUpdated.addListener(async ({ contextualIdentity }) => {
-  try {
-    const persistedMap = await loadGroupMap();
-    for (const [key, groupId] of Object.entries(persistedMap)) {
-      if (!key.endsWith(`::${contextualIdentity.cookieStoreId}`)) continue;
-      try {
-        await applyGroupMetadata(groupId, contextualIdentity);
-      } catch (e) {
-        log.warn("refresh metadata failed:", e);
+// When a window is closed, drop its cached group entries.
+if (browser.windows && browser.windows.onRemoved) {
+  browser.windows.onRemoved.addListener((windowId) => {
+    withLock("windows.onRemoved", async () => {
+      const persistedMap = await loadGroupMap();
+      const prefix = `${windowId}::`;
+      let changed = false;
+      for (const key of Object.keys(persistedMap)) {
+        if (key.startsWith(prefix)) {
+          delete persistedMap[key];
+          changed = true;
+        }
+      }
+      if (changed) await saveGroupMap(persistedMap);
+    });
+  });
+}
+
+// When containers are renamed/recolored, refresh metadata of matching groups
+// verified by actual tab ownership rather than trusting cached group IDs.
+async function handleContainerUpdatedImpl(contextualIdentity) {
+  const windows = await browser.windows.getAll();
+  for (const win of windows) {
+    if (win.type !== "normal") continue;
+    let groups;
+    let tabs;
+    try {
+      [groups, tabs] = await Promise.all([
+        browser.tabGroups.query({ windowId: win.id }),
+        browser.tabs.query({ windowId: win.id }),
+      ]);
+    } catch (e) {
+      log.warn("failed to query window groups for container update:", win.id, e);
+      continue;
+    }
+    for (const group of groups) {
+      const members = tabs.filter((tab) => tab.groupId === group.id);
+      if (
+        members.length > 0 &&
+        members.every((tab) => tab.cookieStoreId === contextualIdentity.cookieStoreId)
+      ) {
+        await applyGroupMetadata(group.id, contextualIdentity);
       }
     }
-  } catch (e) {
-    log.warn("contextualIdentities.onUpdated handler failed:", e);
   }
+}
+
+browser.contextualIdentities.onUpdated.addListener(({ contextualIdentity }) => {
+  withLock("contextualIdentities.onUpdated", () => handleContainerUpdatedImpl(contextualIdentity));
 });
 
-// When a container is removed, drop its cached group entries.
-browser.contextualIdentities.onRemoved.addListener(async ({ contextualIdentity }) => {
-  try {
+// When a container is removed, drop its cached group entries under the lock.
+browser.contextualIdentities.onRemoved.addListener(({ contextualIdentity }) => {
+  withLock("contextualIdentities.onRemoved", async () => {
     const persistedMap = await loadGroupMap();
     let changed = false;
     for (const key of Object.keys(persistedMap)) {
@@ -589,7 +640,5 @@ browser.contextualIdentities.onRemoved.addListener(async ({ contextualIdentity }
       }
     }
     if (changed) await saveGroupMap(persistedMap);
-  } catch (e) {
-    log.warn("contextualIdentities.onRemoved handler failed:", e);
-  }
+  });
 });
