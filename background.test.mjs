@@ -507,22 +507,37 @@ test("audible refresh ignores stale cross-session map collision and derives cont
   assert.equal(f.groupFor(1).color, "blue");
 });
 
-test("audible refresh still works when containerGroupMap is empty and skips non-container groups", async () => {
+test("audible refresh works without cache and toggles ♪ on manual groups while preserving custom titles", async () => {
   const f = fixture({
     tabs: [
       { id: 1, cookieStoreId: A, groupId: 10, audible: true },
       { id: 2, cookieStoreId: "firefox-default", groupId: 20, audible: true },
+      { id: 3, cookieStoreId: A, groupId: 30, audible: true },
     ],
     groups: [
       { id: 10, title: "Client-A", color: "red" },
       { id: 20, title: "My Manual Group", color: "grey" },
+      { id: 30, title: "Sprint", color: "purple" },
     ],
     map: {},
   });
   await f.run("refreshGroupAudibleStateImpl(10)");
   await f.run("refreshGroupAudibleStateImpl(20)");
+  await f.run("refreshGroupAudibleStateImpl(30)");
   assert.equal(f.groupFor(1).title, "Client-A ♪");
+  assert.equal(f.groupFor(2).title, "My Manual Group ♪");
+  assert.equal(f.groupFor(2).color, "grey");
+  assert.equal(f.groupFor(3).title, "Sprint ♪");
+  assert.equal(f.groupFor(3).color, "purple");
+
+  // Stopping audio removes " ♪" without clobbering custom names or colors.
+  f.state.tabs[1].audible = false;
+  f.state.tabs[2].audible = false;
+  await f.run("refreshGroupAudibleStateImpl(20)");
+  await f.run("refreshGroupAudibleStateImpl(30)");
   assert.equal(f.groupFor(2).title, "My Manual Group");
+  assert.equal(f.groupFor(3).title, "Sprint");
+  assert.equal(f.groupFor(3).color, "purple");
 });
 
 test("contextualIdentities.onUpdated updates only the container's default group, leaving manual groups and stale IDs alone", async () => {
@@ -881,4 +896,24 @@ test("tabGroups.onMoved updates containerGroupMap when a default group moves acr
   await f.events.tabGroupsOnMoved.emit({ ...f.state.groups[0] });
   await f.drain();
   assert.deepEqual(f.state.storage.containerGroupMap, { [`2::${A}`]: 10 });
+});
+
+test("disabling audibleIndicator clears ♪ from both default and manual groups without moving tabs", async () => {
+  const f = fixture({
+    tabs: [
+      { id: 1, cookieStoreId: A, groupId: 10, audible: true },
+      { id: 2, cookieStoreId: A, groupId: 20, audible: true },
+    ],
+    groups: [
+      { id: 10, title: "Client-A ♪", color: "red" },
+      { id: 20, title: "Sprint ♪", color: "purple" },
+    ],
+    map: { [`1::${A}`]: 10 },
+  });
+  f.state.storage.settings = { autoCollapseInactiveGroups: true, audibleIndicator: false };
+  await f.run();
+  assert.equal(f.groupCalls.length, 0);
+  assert.equal(f.groupFor(1).title, "Client-A");
+  assert.equal(f.groupFor(2).title, "Sprint");
+  assert.equal(f.groupFor(2).color, "purple");
 });

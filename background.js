@@ -128,6 +128,11 @@ function mapContainerColor(containerColor) {
   return CONTAINER_COLOR_MAP[containerColor] || "grey";
 }
 
+function stripAudibleIndicator(title) {
+  if (typeof title !== "string") return "";
+  return title.endsWith(AUDIBLE_INDICATOR) ? title.slice(0, -AUDIBLE_INDICATOR.length) : title;
+}
+
 function matchesContainerTitle(groupTitle, containerName) {
   return groupTitle === containerName || groupTitle === `${containerName}${AUDIBLE_INDICATOR}`;
 }
@@ -371,6 +376,7 @@ async function regroupAllWindowsImpl() {
     try {
       await syncWindowMapEntries(win.id, persistedMap);
       await groupTabsInWindow(win.id, persistedMap);
+      await refreshAllWindowGroupsAudibleStateImpl(win.id);
       await reconcileAutoCollapseImpl(win.id);
     } catch (e) {
       log.error("failed in window", win.id, e);
@@ -543,14 +549,48 @@ async function refreshGroupAudibleStateImpl(groupId) {
   }
 
   const cookieStoreId = await getGroupContainerCookieStoreId(groupId);
-  if (!cookieStoreId) return;
+  if (cookieStoreId) {
+    const identity = await getContainerIdentity(cookieStoreId);
+    if (identity && matchesContainerTitle(group.title, identity.name)) {
+      await applyGroupMetadata(groupId, identity);
+      return;
+    }
+  }
 
-  const identity = await getContainerIdentity(cookieStoreId);
-  if (!identity) return;
+  // Manual (custom-named, mixed, or uncontainerized) group: preserve its custom
+  // title and color, only toggling the " ♪" suffix.
+  let shouldHaveIndicator = false;
+  try {
+    const settings = await loadSettings();
+    if (settings.audibleIndicator) {
+      shouldHaveIndicator = await isGroupAudible(groupId);
+    }
+  } catch {
+    shouldHaveIndicator = false;
+  }
 
-  if (!matchesContainerTitle(group.title, identity.name)) return;
+  const currentTitle = typeof group.title === "string" ? group.title : "";
+  const baseTitle = stripAudibleIndicator(currentTitle);
+  const nextTitle = shouldHaveIndicator ? `${baseTitle}${AUDIBLE_INDICATOR}` : baseTitle;
+  if (nextTitle !== currentTitle) {
+    try {
+      await browser.tabGroups.update(groupId, { title: nextTitle });
+    } catch (e) {
+      log.warn("tabGroups.update failed:", e);
+    }
+  }
+}
 
-  await applyGroupMetadata(groupId, identity);
+async function refreshAllWindowGroupsAudibleStateImpl(windowId) {
+  let groups;
+  try {
+    groups = await browser.tabGroups.query({ windowId });
+  } catch {
+    return;
+  }
+  for (const group of groups) {
+    await refreshGroupAudibleStateImpl(group.id);
+  }
 }
 
 const windowAudibleRefreshTimers = new Map();

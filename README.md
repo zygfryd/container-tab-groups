@@ -10,19 +10,24 @@
 
 ## Features
 
-- Auto-groups every non-pinned tab into a tab group named after its container.
+- Auto-groups ungrouped, non-pinned container tabs into a default tab group
+  named after their container, while leaving tabs in manually created groups
+  untouched (never emptying or deleting manual groups).
+- Manually renaming a container's default group detaches it as a custom manual
+  group; renaming it back to the container's name restores its original
+  default-group role.
 - Reuses the container's color (mapped to the closest `tabGroups` palette color).
-- Auto-collapses inactive container groups when you switch tabs, so only the
-  "profile" you're using stays expanded. Toggle in the options page.
-- Audible indicator: appends a " ♪" to the title of any group whose tabs are
-  currently playing sound, so you can see at a glance which "profile" is
-  making noise. Toggle in the options page.
+- Auto-collapses inactive tab groups (container and manual) when you switch
+  tabs, so only the active group stays expanded. Toggle in the options page.
+- Audible indicator: appends a " ♪" to the title of any group (container or
+  manual, preserving custom titles) whose tabs are currently playing sound.
+  Toggle in the options page.
 - Keyboard shortcut to toggle mute on the audible tab
   (`Ctrl+Shift+.` on Linux/Windows, `Cmd+Shift+.` on macOS). Reassign at
   `about:addons` -> gear -> Manage Extension Shortcuts.
 - Reacts to live changes: tabs created, attached to another window, or moved
   to a different container; containers renamed, recolored, or deleted; tab
-  groups deleted manually.
+  groups renamed, moved, or deleted manually.
 - Persistent container -> group mapping in `storage.local`, so a background
   script restart doesn't fragment groups.
 - Single mutex serializes all mutating operations to avoid races.
