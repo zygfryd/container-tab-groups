@@ -31,7 +31,7 @@ function fixture({
         })),
     storage: { containerGroupMap: structuredClone(map) },
   };
-  const makeEvent = () => {
+  const makeEvent = ({ matchFilter } = {}) => {
     const listeners = [];
     return {
       listeners,
@@ -40,7 +40,8 @@ function fixture({
       },
       async emit(...args) {
         let lastResult;
-        for (const { fn } of listeners) {
+        for (const { fn, filter } of listeners) {
+          if (matchFilter && filter && !matchFilter(filter, args)) continue;
           const res = await fn(...args);
           if (res !== undefined) lastResult = res;
         }
@@ -52,7 +53,12 @@ function fixture({
     contextualIdentitiesOnUpdated: makeEvent(),
     contextualIdentitiesOnRemoved: makeEvent(),
     tabsOnCreated: makeEvent(),
-    tabsOnUpdated: makeEvent(),
+    tabsOnUpdated: makeEvent({
+      matchFilter: (filter, [, changeInfo]) =>
+        !filter.properties || filter.properties.some((prop) => prop in (changeInfo || {})),
+    }),
+    tabsOnRemoved: makeEvent(),
+    tabsOnDetached: makeEvent(),
     tabsOnAttached: makeEvent(),
     tabsOnActivated: makeEvent(),
     tabGroupsOnRemoved: makeEvent(),
@@ -61,6 +67,16 @@ function fixture({
     runtimeOnStartup: makeEvent(),
     runtimeOnMessage: makeEvent(),
     commandsOnCommand: makeEvent(),
+  };
+  const timers = new Map();
+  let nextTimerId = 1;
+  const fakeSetTimeout = (fn) => {
+    const id = nextTimerId++;
+    timers.set(id, fn);
+    return id;
+  };
+  const fakeClearTimeout = (id) => {
+    timers.delete(id);
   };
   const errors = [];
   const warnings = [];
@@ -125,6 +141,8 @@ function fixture({
       },
       onCreated: events.tabsOnCreated,
       onUpdated: events.tabsOnUpdated,
+      onRemoved: events.tabsOnRemoved,
+      onDetached: events.tabsOnDetached,
       onAttached: events.tabsOnAttached,
       onActivated: events.tabsOnActivated,
     },
@@ -169,10 +187,14 @@ function fixture({
       warn: (...args) => warnings.push(args),
       error: (...args) => errors.push(args),
     },
-    setTimeout,
-    clearTimeout,
+    setTimeout: fakeSetTimeout,
+    clearTimeout: fakeClearTimeout,
   });
   vm.runInContext(source, context);
+  const drain = async () => {
+    await vm.runInContext("opChain", context);
+    assert.deepEqual(errors, [], "Background operations must succeed");
+  };
   return {
     ...state,
     state,
@@ -180,9 +202,16 @@ function fixture({
     groupCalls,
     warnings,
     errors,
-    async drain() {
-      await vm.runInContext("opChain", context);
-      assert.deepEqual(errors, [], "Background operations must succeed");
+    drain,
+    async flushTimers() {
+      while (timers.size > 0) {
+        const batch = [...timers.entries()];
+        timers.clear();
+        for (const [, fn] of batch) {
+          fn();
+        }
+        await drain();
+      }
     },
     async run(code = "regroupAllWindows()") {
       await vm.runInContext(code, context);
@@ -480,4 +509,69 @@ test("reset-cache message clears containerGroupMap under the lock", async () => 
   await f.drain();
   assert.equal(res.ok, true);
   assert.equal(f.state.storage.containerGroupMap, undefined);
+});
+
+test("closing the last audible tab removes the ♪ suffix from its group", async () => {
+  const f = fixture({
+    tabs: [
+      { id: 1, cookieStoreId: A, groupId: 10, audible: false },
+      { id: 2, cookieStoreId: A, groupId: 10, audible: true },
+    ],
+    groups: [{ id: 10, title: "Client-A ♪", color: "red" }],
+  });
+  f.state.tabs = f.state.tabs.filter((t) => t.id !== 2);
+  await f.events.tabsOnRemoved.emit(2, { windowId: 1, isWindowClosing: false });
+  await f.flushTimers();
+  assert.equal(f.groupFor(1).title, "Client-A");
+});
+
+test("closing one of two audible tabs keeps the ♪ suffix", async () => {
+  const f = fixture({
+    tabs: [
+      { id: 1, cookieStoreId: A, groupId: 10, audible: true },
+      { id: 2, cookieStoreId: A, groupId: 10, audible: true },
+    ],
+    groups: [{ id: 10, title: "Client-A ♪", color: "red" }],
+  });
+  f.state.tabs = f.state.tabs.filter((t) => t.id !== 2);
+  await f.events.tabsOnRemoved.emit(2, { windowId: 1, isWindowClosing: false });
+  await f.flushTimers();
+  assert.equal(f.groupFor(1).title, "Client-A ♪");
+});
+
+test("detaching an audible tab to another window clears ♪ on the source window group", async () => {
+  const f = fixture({
+    windows: [
+      { id: 1, type: "normal" },
+      { id: 2, type: "normal" },
+    ],
+    tabs: [
+      { id: 1, windowId: 1, cookieStoreId: A, groupId: 10, audible: false },
+      { id: 2, windowId: 2, cookieStoreId: A, groupId: -1, audible: true },
+    ],
+    groups: [{ id: 10, windowId: 1, title: "Client-A ♪", color: "red" }],
+  });
+  await f.events.tabsOnDetached.emit(2, { oldWindowId: 1, oldPosition: 1 });
+  await f.flushTimers();
+  assert.equal(f.groupFor(1).title, "Client-A");
+});
+
+test("pinning or ungrouping an audible tab clears ♪ from its former group", async () => {
+  const f = fixture({
+    tabs: [
+      { id: 1, cookieStoreId: A, groupId: 10, audible: false },
+      { id: 2, cookieStoreId: A, groupId: -1, pinned: true, audible: true },
+      { id: 3, cookieStoreId: B, groupId: 20, audible: false },
+      { id: 4, cookieStoreId: B, groupId: -1, audible: true },
+    ],
+    groups: [
+      { id: 10, title: "Client-A ♪", color: "red" },
+      { id: 20, title: "Client-B ♪", color: "blue" },
+    ],
+  });
+  await f.events.tabsOnUpdated.emit(2, { pinned: true }, f.state.tabs[1]);
+  await f.events.tabsOnUpdated.emit(4, { groupId: -1 }, f.state.tabs[3]);
+  await f.flushTimers();
+  assert.equal(f.groupFor(1).title, "Client-A");
+  assert.equal(f.groupFor(3).title, "Client-B");
 });

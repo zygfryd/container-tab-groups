@@ -432,6 +432,34 @@ async function refreshGroupAudibleStateImpl(groupId) {
   await applyGroupMetadata(groupId, identity);
 }
 
+const windowAudibleRefreshTimers = new Map();
+
+function scheduleWindowAudibleRefresh(windowId) {
+  if (windowId == null) return;
+  if (windowAudibleRefreshTimers.has(windowId)) {
+    clearTimeout(windowAudibleRefreshTimers.get(windowId));
+  }
+  const timer = setTimeout(() => {
+    windowAudibleRefreshTimers.delete(windowId);
+    withLock(`window-audible-refresh(${windowId})`, () => refreshWindowAudibleGroupsImpl(windowId));
+  }, AUDIBLE_REFRESH_DEBOUNCE_MS);
+  windowAudibleRefreshTimers.set(windowId, timer);
+}
+
+async function refreshWindowAudibleGroupsImpl(windowId) {
+  let groups;
+  try {
+    groups = await browser.tabGroups.query({ windowId });
+  } catch {
+    return;
+  }
+  for (const group of groups) {
+    if (typeof group.title === "string" && group.title.endsWith(AUDIBLE_INDICATOR)) {
+      await refreshGroupAudibleStateImpl(group.id);
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Toggle mute on the audible tab
 // ---------------------------------------------------------------------------
@@ -522,9 +550,13 @@ browser.tabs.onCreated.addListener((tab) => {
 // is closed and a new tab is created with a different cookieStoreId, so
 // onCreated covers most cases. We also watch for pinned/unpinned changes.
 browser.tabs.onUpdated.addListener(
-  (tabId, changeInfo) => {
+  (tabId, changeInfo, tab) => {
     if ("pinned" in changeInfo) {
-      scheduleTabHandling(tabId);
+      if (changeInfo.pinned && tab) {
+        scheduleWindowAudibleRefresh(tab.windowId);
+      } else {
+        scheduleTabHandling(tabId);
+      }
     }
   },
   { properties: ["pinned"] }
@@ -540,12 +572,49 @@ browser.tabs.onUpdated.addListener(
   { properties: ["audible", "mutedInfo"] }
 );
 
+// Refresh the " ♪" suffix when a tab enters or leaves a group (e.g. ungrouped
+// or dragged out of its group).
+browser.tabs.onUpdated.addListener(
+  (_tabId, _changeInfo, tab) => {
+    if (!tab) return;
+    if (typeof tab.groupId === "number" && tab.groupId !== TAB_GROUP_ID_NONE) {
+      scheduleAudibleRefresh(tab.groupId);
+    }
+    scheduleWindowAudibleRefresh(tab.windowId);
+  },
+  { properties: ["groupId"] }
+);
+
 // Toggle mute on the audible tab via the configured keyboard shortcut.
 browser.commands.onCommand.addListener((command) => {
   if (command === "toggle-mute") {
     toggleMuteOnAudibleTab().catch((e) => log.error("toggle-mute command failed:", e));
   }
 });
+
+// When a tab is closed, cancel pending placement and clear stale " ♪" titles
+// in its window if that tab was the last audible one in its group.
+if (browser.tabs.onRemoved) {
+  browser.tabs.onRemoved.addListener((tabId, removeInfo) => {
+    if (pendingTabs.has(tabId)) {
+      clearTimeout(pendingTabs.get(tabId));
+      pendingTabs.delete(tabId);
+    }
+    if (removeInfo && !removeInfo.isWindowClosing) {
+      scheduleWindowAudibleRefresh(removeInfo.windowId);
+    }
+  });
+}
+
+// When a tab is dragged out of a window, refresh audible group indicators in
+// the source window in case the detached tab was producing sound.
+if (browser.tabs.onDetached) {
+  browser.tabs.onDetached.addListener((_tabId, detachInfo) => {
+    if (detachInfo) {
+      scheduleWindowAudibleRefresh(detachInfo.oldWindowId);
+    }
+  });
+}
 
 // When a tab is dragged into another window, re-place it in that window's
 // container group.
