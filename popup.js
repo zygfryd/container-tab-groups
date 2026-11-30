@@ -38,6 +38,9 @@ const VOLUME_OFF_PATH =
 // Track rendered rows so they remain visible after mute (when the tab is no
 // longer "audible") - the user can still unmute from the same row.
 const rowsByTabId = new Map();
+const pendingTabIds = new Set();
+const removedTabIds = new Set();
+const PRIVATE_COOKIE_STORE_ID = "firefox-private";
 
 function makeIcon(pathD) {
   const svg = document.createElementNS(SVG_NS, "svg");
@@ -53,7 +56,13 @@ function makeIcon(pathD) {
 }
 
 async function getContainerIdentity(cookieStoreId) {
-  if (!cookieStoreId || cookieStoreId === DEFAULT_COOKIE_STORE_ID) return null;
+  if (
+    !cookieStoreId ||
+    cookieStoreId === DEFAULT_COOKIE_STORE_ID ||
+    cookieStoreId === PRIVATE_COOKIE_STORE_ID
+  ) {
+    return null;
+  }
   try {
     return await browser.contextualIdentities.get(cookieStoreId);
   } catch {
@@ -65,8 +74,10 @@ function isMuted(tab) {
   return Boolean(tab.mutedInfo && tab.mutedInfo.muted);
 }
 
-function isAudible(tab) {
-  return Boolean(tab.audible) && !isMuted(tab);
+function isMutedByThisExtension(tab) {
+  if (!isMuted(tab)) return false;
+  const extId = browser.runtime && browser.runtime.id;
+  return tab.mutedInfo.reason === "extension" && (!extId || tab.mutedInfo.extensionId === extId);
 }
 
 function renderEmpty() {
@@ -101,8 +112,6 @@ function buildRow(tab, identity) {
 
   const title = document.createElement("div");
   title.className = "title";
-  title.textContent = tab.title || "(untitled)";
-  if (tab.title) title.title = tab.title;
   info.appendChild(title);
 
   // Controls column.
@@ -133,9 +142,48 @@ function buildRow(tab, identity) {
 
 function updateRowState(row, tab) {
   const toggleBtn = row.querySelector('[data-action="toggle"]');
-  const audible = isAudible(tab);
-  toggleBtn.replaceChildren(makeIcon(audible ? VOLUME_UP_PATH : VOLUME_OFF_PATH));
-  toggleBtn.title = audible ? "Mute" : "Unmute";
+  const muted = isMuted(tab);
+  toggleBtn.replaceChildren(makeIcon(muted ? VOLUME_OFF_PATH : VOLUME_UP_PATH));
+  toggleBtn.title = muted ? "Unmute" : "Mute";
+
+  const titleEl = row.querySelector(".title");
+  if (titleEl) {
+    titleEl.textContent = tab.title || "(untitled)";
+    if (tab.title) {
+      titleEl.title = tab.title;
+    } else {
+      titleEl.removeAttribute("title");
+    }
+  }
+}
+
+async function ensureRow(tab) {
+  if (rowsByTabId.has(tab.id)) {
+    updateRowState(rowsByTabId.get(tab.id), tab);
+    return;
+  }
+  if (pendingTabIds.has(tab.id)) return;
+  pendingTabIds.add(tab.id);
+  removedTabIds.delete(tab.id);
+  try {
+    const identity = await getContainerIdentity(tab.cookieStoreId);
+    if (removedTabIds.has(tab.id)) return;
+    if (rowsByTabId.has(tab.id)) {
+      updateRowState(rowsByTabId.get(tab.id), tab);
+      return;
+    }
+    let latestTab = tab;
+    try {
+      latestTab = await browser.tabs.get(tab.id);
+    } catch {
+      return;
+    }
+    if (removedTabIds.has(tab.id)) return;
+    if (rowsByTabId.size === 0) clearEmptyState();
+    tracksEl.appendChild(buildRow(latestTab, identity));
+  } finally {
+    pendingTabIds.delete(tab.id);
+  }
 }
 
 async function refreshRow(tabId) {
@@ -174,8 +222,10 @@ async function handleToggle(tabId) {
 async function handleFocus(tabId) {
   try {
     const tab = await browser.tabs.get(tabId);
-    await browser.windows.update(tab.windowId, { focused: true });
+    // Activate the tab before focusing its window: focusing another window
+    // closes the toolbar popup immediately and tears down this context.
     await browser.tabs.update(tabId, { active: true });
+    await browser.windows.update(tab.windowId, { focused: true });
   } catch (e) {
     console.warn("[popup] focus failed:", e);
   } finally {
@@ -184,16 +234,27 @@ async function handleFocus(tabId) {
 }
 
 async function initialRender() {
-  const audibleTabs = await browser.tabs.query({ audible: true });
-  if (audibleTabs.length === 0) {
-    renderEmpty();
+  const [audibleTabs, mutedTabs] = await Promise.all([
+    browser.tabs.query({ audible: true }),
+    browser.tabs.query({ muted: true }),
+  ]);
+  const tabsById = new Map();
+  for (const tab of audibleTabs) {
+    tabsById.set(tab.id, tab);
+  }
+  for (const tab of mutedTabs) {
+    if (isMutedByThisExtension(tab) && !tabsById.has(tab.id)) {
+      tabsById.set(tab.id, tab);
+    }
+  }
+  if (tabsById.size === 0) {
+    if (rowsByTabId.size === 0) renderEmpty();
     return;
   }
-  clearEmptyState();
-  for (const tab of audibleTabs) {
-    const identity = await getContainerIdentity(tab.cookieStoreId);
-    tracksEl.appendChild(buildRow(tab, identity));
+  for (const tab of tabsById.values()) {
+    await ensureRow(tab);
   }
+  if (rowsByTabId.size === 0) renderEmpty();
 }
 
 // Re-render when audible / muted state changes for tabs we already display,
@@ -205,15 +266,14 @@ browser.tabs.onUpdated.addListener(
       return;
     }
     if (tab.audible) {
-      const identity = await getContainerIdentity(tab.cookieStoreId);
-      if (rowsByTabId.size === 0) clearEmptyState();
-      tracksEl.appendChild(buildRow(tab, identity));
+      await ensureRow(tab);
     }
   },
   { properties: ["audible", "mutedInfo"] }
 );
 
 browser.tabs.onRemoved.addListener((tabId) => {
+  removedTabIds.add(tabId);
   const row = rowsByTabId.get(tabId);
   if (!row) return;
   row.remove();
