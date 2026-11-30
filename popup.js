@@ -107,6 +107,9 @@ function buildRow(tab, identity) {
   chip.style.background = identity
     ? CONTAINER_COLOR_HEX[identity.color] || FALLBACK_CONTAINER_COLOR
     : FALLBACK_CONTAINER_COLOR;
+  if (identity && identity.color === "yellow") {
+    chip.style.color = "#1c1b22";
+  }
   chip.textContent = identity ? identity.name : "No container";
   info.appendChild(chip);
 

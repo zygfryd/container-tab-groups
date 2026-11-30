@@ -14,7 +14,7 @@ function flash(msg, isError) {
   if (flashTimer != null) {
     clearTimeout(flashTimer);
   }
-  statusEl.style.color = isError ? "#a4262c" : "#126312";
+  statusEl.classList.toggle("is-error", Boolean(isError));
   statusEl.textContent = msg;
   flashTimer = setTimeout(() => {
     flashTimer = null;

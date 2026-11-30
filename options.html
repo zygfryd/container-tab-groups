@@ -4,11 +4,25 @@
     <meta charset="utf-8" />
     <title>Container Tab Groups - Options</title>
     <style>
+      :root {
+        --fg: #1c1b22;
+        --muted: #5b5b66;
+        --status-ok: #126312;
+        --status-err: #a4262c;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --fg: #fbfbfe;
+          --muted: rgba(251, 251, 254, 0.7);
+          --status-ok: #54ffbd;
+          --status-err: #ff848b;
+        }
+      }
       body {
         font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
         margin: 16px;
         font-size: 13px;
-        color: #1c1b22;
+        color: var(--fg);
       }
       h1 {
         font-size: 15px;
@@ -23,13 +37,16 @@
         margin-top: 12px;
       }
       .hint {
-        color: #5b5b66;
+        color: var(--muted);
         margin-top: 8px;
       }
       #status {
         margin-top: 10px;
-        color: #126312;
+        color: var(--status-ok);
         min-height: 16px;
+      }
+      #status.is-error {
+        color: var(--status-err);
       }
     </style>
   </head>
@@ -62,8 +79,8 @@
       </label>
       <div class="hint">
         Adds a small note glyph to the tab group's title whenever any tab in that group is producing
-        sound. Useful to spot which "profile" is making noise. The keyboard shortcut to toggle
-        play/pause is configured at <code>about:addons</code> -> gear -> Manage Extension Shortcuts.
+        sound. Useful to spot which "profile" is making noise. The keyboard shortcut to toggle mute
+        is configured at <code>about:addons</code> -> gear -> Manage Extension Shortcuts.
       </div>
     </div>
 

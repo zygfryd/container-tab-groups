@@ -17,7 +17,7 @@
 - Audible indicator: appends a " ♪" to the title of any group whose tabs are
   currently playing sound, so you can see at a glance which "profile" is
   making noise. Toggle in the options page.
-- Keyboard shortcut to toggle play/pause on the audible tab
+- Keyboard shortcut to toggle mute on the audible tab
   (`Ctrl+Shift+.` on Linux/Windows, `Cmd+Shift+.` on macOS). Reassign at
   `about:addons` -> gear -> Manage Extension Shortcuts.
 - Reacts to live changes: tabs created, attached to another window, or moved
