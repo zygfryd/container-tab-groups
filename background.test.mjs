@@ -7,7 +7,14 @@ const source = readFileSync(new URL("./background.js", import.meta.url), "utf8")
 const A = "firefox-container-1";
 const B = "firefox-container-2";
 
-function fixture({ names = ["Client-A", "Client-B"], tabs = [], groups = [], map = {} } = {}) {
+function fixture({
+  names = ["Client-A", "Client-B"],
+  tabs = [],
+  groups = [],
+  windows,
+  map = {},
+  hooks = {},
+} = {}) {
   const identities = [A, B].map((cookieStoreId, i) => ({
     cookieStoreId,
     name: names[i],
@@ -16,10 +23,18 @@ function fixture({ names = ["Client-A", "Client-B"], tabs = [], groups = [], map
   const state = {
     tabs: tabs.map((tab) => ({ windowId: 1, groupId: -1, pinned: false, ...tab })),
     groups: groups.map((group) => ({ windowId: 1, ...group })),
+    windows: windows
+      ? windows.map((win) => ({ type: "normal", ...win }))
+      : [...new Set(tabs.map((tab) => tab.windowId ?? 1))].map((id) => ({
+          id,
+          type: "normal",
+        })),
     storage: { containerGroupMap: structuredClone(map) },
   };
   const event = { addListener() {} };
   const errors = [];
+  const warnings = [];
+  const groupCalls = [];
   let nextGroupId = 100;
   const browser = {
     storage: {
@@ -34,6 +49,9 @@ function fixture({ names = ["Client-A", "Client-B"], tabs = [], groups = [], map
     },
     contextualIdentities: {
       async get(id) {
+        if (hooks.onContextualIdentityGet) {
+          await hooks.onContextualIdentityGet(id, state);
+        }
         const identity = identities.find((item) => item.cookieStoreId === id);
         if (!identity) throw new Error("Unknown container");
         return { ...identity };
@@ -53,6 +71,7 @@ function fixture({ names = ["Client-A", "Client-B"], tabs = [], groups = [], map
         return { ...tab };
       },
       async group({ tabIds, groupId, createProperties }) {
+        groupCalls.push({ tabIds: [...tabIds], groupId, createProperties });
         if (groupId == null) {
           groupId = nextGroupId++;
           state.groups.push({ id: groupId, windowId: createProperties.windowId });
@@ -61,7 +80,9 @@ function fixture({ names = ["Client-A", "Client-B"], tabs = [], groups = [], map
         assert.ok(group, "Target group exists");
         for (const id of tabIds) {
           const tab = state.tabs.find((item) => item.id === id);
-          assert.equal(tab.windowId, group.windowId);
+          assert.ok(tab, `Tab ${id} exists`);
+          assert.equal(tab.windowId, group.windowId, "Must never reparent tabs across windows");
+          assert.equal(tab.pinned, false, "Must never group pinned tabs");
           tab.groupId = groupId;
         }
         state.groups = state.groups.filter((item) =>
@@ -91,11 +112,13 @@ function fixture({ names = ["Client-A", "Client-B"], tabs = [], groups = [], map
       onRemoved: event,
     },
     windows: {
+      async get(id) {
+        const win = state.windows.find((item) => item.id === id);
+        if (!win) throw new Error("Missing window");
+        return { ...win };
+      },
       async getAll() {
-        return [...new Set(state.tabs.map((tab) => tab.windowId))].map((id) => ({
-          id,
-          type: "normal",
-        }));
+        return state.windows.map((win) => ({ ...win }));
       },
     },
     runtime: { onInstalled: event, onStartup: event, onMessage: event },
@@ -103,7 +126,11 @@ function fixture({ names = ["Client-A", "Client-B"], tabs = [], groups = [], map
   };
   const context = vm.createContext({
     browser,
-    console: { log() {}, warn() {}, error: (...args) => errors.push(args) },
+    console: {
+      log() {},
+      warn: (...args) => warnings.push(args),
+      error: (...args) => errors.push(args),
+    },
     setTimeout,
     clearTimeout,
   });
@@ -111,6 +138,8 @@ function fixture({ names = ["Client-A", "Client-B"], tabs = [], groups = [], map
   return {
     ...state,
     state,
+    groupCalls,
+    warnings,
     async run(code = "regroupAllWindows()") {
       await vm.runInContext(code, context);
       assert.deepEqual(errors, [], "Background operations must succeed");
@@ -233,4 +262,96 @@ test("leaves pinned, default and unknown-container tabs alone", async () => {
   });
   await f.run();
   assert.ok(f.state.tabs.every((tab) => tab.groupId === -1));
+});
+
+test("skips private browsing tabs without warnings", async () => {
+  const f = fixture({
+    tabs: [{ id: 1, cookieStoreId: "firefox-private" }],
+  });
+  await f.run();
+  await f.run("handleSingleTab(1)");
+  assert.equal(f.state.tabs[0].groupId, -1);
+  assert.deepEqual(f.warnings, []);
+});
+
+test("handleSingleTab skips non-normal windows like popups", async () => {
+  const f = fixture({
+    windows: [
+      { id: 1, type: "normal" },
+      { id: 2, type: "popup" },
+    ],
+    tabs: [
+      { id: 1, windowId: 1, cookieStoreId: A },
+      { id: 2, windowId: 2, cookieStoreId: A },
+    ],
+  });
+  await f.run("handleSingleTab(2)");
+  assert.equal(f.state.tabs.find((t) => t.id === 2).groupId, -1);
+  assert.equal(f.groupCalls.length, 0);
+});
+
+test("never reparents a tab that moves to another window mid-operation", async () => {
+  let moved = false;
+  const f = fixture({
+    windows: [
+      { id: 1, type: "normal" },
+      { id: 2, type: "normal" },
+    ],
+    tabs: [
+      { id: 1, windowId: 1, cookieStoreId: A, groupId: 10 },
+      { id: 2, windowId: 1, cookieStoreId: A },
+    ],
+    groups: [{ id: 10, windowId: 1, title: "Client-A" }],
+    hooks: {
+      onContextualIdentityGet(_id, state) {
+        if (!moved) {
+          moved = true;
+          // Simulate user dragging tab 2 to window 2 before tabs.group() runs.
+          state.tabs.find((t) => t.id === 2).windowId = 2;
+        }
+      },
+    },
+  });
+  await f.run("handleSingleTab(2)");
+  assert.equal(f.state.tabs.find((t) => t.id === 2).windowId, 2);
+  assert.equal(f.state.tabs.find((t) => t.id === 2).groupId, -1);
+  assert.equal(f.groupCalls.length, 0);
+});
+
+test("tab closed or pinned mid-regroup does not break grouping remaining bucket tabs", async () => {
+  let mutated = false;
+  const f = fixture({
+    tabs: [
+      { id: 1, cookieStoreId: A },
+      { id: 2, cookieStoreId: A },
+      { id: 3, cookieStoreId: A },
+    ],
+    hooks: {
+      onContextualIdentityGet(_id, state) {
+        if (!mutated) {
+          mutated = true;
+          // Close tab 1 and pin tab 2 mid-regroup.
+          state.tabs = state.tabs.filter((t) => t.id !== 1);
+          state.tabs.find((t) => t.id === 2).pinned = true;
+        }
+      },
+    },
+  });
+  await f.run();
+  assert.equal(f.state.tabs.find((t) => t.id === 2).groupId, -1);
+  assert.equal(f.groupFor(3).title, "Client-A");
+});
+
+test("regroup skips redundant tabs.group calls when tabs are already in their group", async () => {
+  const f = fixture({
+    tabs: [
+      { id: 1, cookieStoreId: A, groupId: 10 },
+      { id: 2, cookieStoreId: A, groupId: 10 },
+    ],
+    groups: [{ id: 10, title: "Old name" }],
+    map: { [`1::${A}`]: 10 },
+  });
+  await f.run();
+  assert.equal(f.groupCalls.length, 0);
+  assert.equal(f.groupFor(1).title, "Client-A");
 });

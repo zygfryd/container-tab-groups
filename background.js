@@ -27,6 +27,7 @@ const log = {
 };
 
 const DEFAULT_COOKIE_STORE_ID = "firefox-default";
+const PRIVATE_COOKIE_STORE_ID = "firefox-private";
 const STORAGE_KEY = "containerGroupMap"; // { [windowId::cookieStoreId]: groupId }
 const SETTINGS_KEY = "settings";
 const NEW_TAB_DEBOUNCE_MS = 250;
@@ -102,8 +103,16 @@ async function loadSettings() {
 // Container helpers
 // ---------------------------------------------------------------------------
 
+function isContainerCookieStoreId(cookieStoreId) {
+  return (
+    Boolean(cookieStoreId) &&
+    cookieStoreId !== DEFAULT_COOKIE_STORE_ID &&
+    cookieStoreId !== PRIVATE_COOKIE_STORE_ID
+  );
+}
+
 async function getContainerIdentity(cookieStoreId) {
-  if (!cookieStoreId || cookieStoreId === DEFAULT_COOKIE_STORE_ID) {
+  if (!isContainerCookieStoreId(cookieStoreId)) {
     return null;
   }
   try {
@@ -201,20 +210,43 @@ async function placeTabsInContainerGroup(windowId, cookieStoreId, tabIds, persis
   if (!tabIds || tabIds.length === 0) return null;
 
   const identity = await getContainerIdentity(cookieStoreId);
-  if (!identity) return null; // Default container or unknown - leave ungrouped.
+  if (!identity) return null; // Default container, private, or unknown - leave ungrouped.
 
+  const requestedIds = new Set(tabIds);
   let groupId = await resolveGroupId(windowId, identity, persistedMap);
 
+  // Re-query the target window immediately before grouping so tabs that moved
+  // to another window, closed, were pinned, or changed container during earlier
+  // awaits are never reparented back or passed to tabs.group().
+  const currentWindowTabs = await browser.tabs.query({ windowId });
+  const eligibleTabs = currentWindowTabs.filter(
+    (tab) => requestedIds.has(tab.id) && !tab.pinned && tab.cookieStoreId === cookieStoreId
+  );
+  if (eligibleTabs.length === 0) return null;
+
+  if (groupId != null) {
+    const members = currentWindowTabs.filter((tab) => tab.groupId === groupId);
+    const stillValid =
+      members.length > 0 && members.every((tab) => tab.cookieStoreId === cookieStoreId);
+    if (!stillValid) {
+      delete persistedMap[mapKey(windowId, cookieStoreId)];
+      groupId = null;
+    }
+  }
+
   if (groupId == null) {
-    // Create a new group from these tabs.
+    // Create a new group from these tabs in their current window.
     groupId = await browser.tabs.group({
-      tabIds,
+      tabIds: eligibleTabs.map((tab) => tab.id),
       createProperties: { windowId },
     });
     persistedMap[mapKey(windowId, cookieStoreId)] = groupId;
   } else {
-    // Append tabs to the existing group.
-    await browser.tabs.group({ tabIds, groupId });
+    // Only append tabs not already in the target group.
+    const toGroup = eligibleTabs.filter((tab) => tab.groupId !== groupId).map((tab) => tab.id);
+    if (toGroup.length > 0) {
+      await browser.tabs.group({ tabIds: toGroup, groupId });
+    }
   }
 
   await applyGroupMetadata(groupId, identity);
@@ -232,10 +264,9 @@ async function groupTabsInWindow(windowId, persistedMap) {
   const buckets = new Map();
   for (const tab of tabs) {
     if (tab.pinned) continue;
-    const id = tab.cookieStoreId || DEFAULT_COOKIE_STORE_ID;
-    if (id === DEFAULT_COOKIE_STORE_ID) continue;
-    if (!buckets.has(id)) buckets.set(id, []);
-    buckets.get(id).push(tab.id);
+    if (!isContainerCookieStoreId(tab.cookieStoreId)) continue;
+    if (!buckets.has(tab.cookieStoreId)) buckets.set(tab.cookieStoreId, []);
+    buckets.get(tab.cookieStoreId).push(tab.id);
   }
 
   for (const [cookieStoreId, tabIds] of buckets) {
@@ -277,7 +308,14 @@ async function handleSingleTabImpl(tabId) {
     return;
   }
   if (!tab || tab.pinned) return;
-  if (!tab.cookieStoreId || tab.cookieStoreId === DEFAULT_COOKIE_STORE_ID) return;
+  if (!isContainerCookieStoreId(tab.cookieStoreId)) return;
+
+  try {
+    const win = await browser.windows.get(tab.windowId);
+    if (!win || win.type !== "normal") return;
+  } catch {
+    return;
+  }
 
   const persistedMap = await loadGroupMap();
   await placeTabsInContainerGroup(tab.windowId, tab.cookieStoreId, [tab.id], persistedMap);
