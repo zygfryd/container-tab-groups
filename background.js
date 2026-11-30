@@ -471,17 +471,92 @@ async function refreshWindowAudibleGroupsImpl(windowId) {
 // the addon's permissions surface minimal (no `scripting`, no host
 // permissions).
 
+const LAST_MUTED_TAB_KEY = "lastMutedTabId";
+
+function isTabMuted(tab) {
+  return Boolean(tab && tab.mutedInfo && tab.mutedInfo.muted);
+}
+
+function getMuteStateStorage() {
+  return (browser.storage && browser.storage.session) || browser.storage.local;
+}
+
+async function loadLastMutedTabId() {
+  try {
+    const data = await getMuteStateStorage().get(LAST_MUTED_TAB_KEY);
+    return typeof data[LAST_MUTED_TAB_KEY] === "number" ? data[LAST_MUTED_TAB_KEY] : null;
+  } catch {
+    return null;
+  }
+}
+
+async function saveLastMutedTabId(tabId) {
+  try {
+    const store = getMuteStateStorage();
+    if (tabId == null) {
+      await store.remove(LAST_MUTED_TAB_KEY);
+    } else {
+      await store.set({ [LAST_MUTED_TAB_KEY]: tabId });
+    }
+  } catch {
+    // Best effort.
+  }
+}
+
+async function pickFocusedOrFirst(tabs) {
+  if (tabs.length === 0) return null;
+  try {
+    const focused = await browser.windows.getLastFocused();
+    return tabs.find((t) => t.windowId === focused.id) || tabs[0];
+  } catch {
+    return tabs[0];
+  }
+}
+
 async function pickMuteTarget() {
   const audibleTabs = await browser.tabs.query({ audible: true });
-  if (audibleTabs.length > 0) {
-    try {
-      const focused = await browser.windows.getLastFocused();
-      return audibleTabs.find((t) => t.windowId === focused.id) || audibleTabs[0];
-    } catch {
-      return audibleTabs[0];
-    }
+
+  // 1. Always prefer an actively playing (unmuted) audible tab so the shortcut
+  // silences noise rather than unmuting a previously muted tab.
+  const unmutedAudible = audibleTabs.filter((t) => !isTabMuted(t));
+  if (unmutedAudible.length > 0) {
+    return pickFocusedOrFirst(unmutedAudible);
   }
-  // No audible tab - fall back to the active tab in the focused window.
+
+  // 2. If nothing is currently producing audible sound, unmute the tab we most
+  // recently muted (Firefox may clear `audible` once a tab is muted).
+  const lastMutedTabId = await loadLastMutedTabId();
+  if (lastMutedTabId != null) {
+    try {
+      const lastTab = await browser.tabs.get(lastMutedTabId);
+      if (isTabMuted(lastTab)) {
+        return lastTab;
+      }
+    } catch {
+      // Tab no longer exists.
+    }
+    await saveLastMutedTabId(null);
+  }
+
+  // 3. Any muted tab that still reports audible (e.g. muted by the user).
+  if (audibleTabs.length > 0) {
+    return pickFocusedOrFirst(audibleTabs);
+  }
+
+  // 4. Any tab muted by this extension (e.g. via the toolbar popup).
+  const mutedTabs = await browser.tabs.query({ muted: true });
+  const extId = browser.runtime && browser.runtime.id;
+  const extMuted = mutedTabs.filter(
+    (t) =>
+      t.mutedInfo &&
+      t.mutedInfo.reason === "extension" &&
+      (!extId || t.mutedInfo.extensionId === extId)
+  );
+  if (extMuted.length > 0) {
+    return pickFocusedOrFirst(extMuted);
+  }
+
+  // 5. Fallback to the active tab in the focused window.
   const [active] = await browser.tabs.query({ active: true, lastFocusedWindow: true });
   return active || null;
 }
@@ -489,9 +564,17 @@ async function pickMuteTarget() {
 async function toggleMuteOnAudibleTab() {
   const target = await pickMuteTarget();
   if (!target) return;
-  const currentlyMuted = Boolean(target.mutedInfo && target.mutedInfo.muted);
+  const nextMuted = !isTabMuted(target);
   try {
-    await browser.tabs.update(target.id, { muted: !currentlyMuted });
+    await browser.tabs.update(target.id, { muted: nextMuted });
+    if (nextMuted) {
+      await saveLastMutedTabId(target.id);
+    } else {
+      const lastId = await loadLastMutedTabId();
+      if (lastId === target.id) {
+        await saveLastMutedTabId(null);
+      }
+    }
   } catch (e) {
     log.warn("tabs.update muted failed:", e);
   }

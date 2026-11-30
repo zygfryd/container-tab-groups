@@ -82,6 +82,8 @@ function fixture({
   const warnings = [];
   const groupCalls = [];
   let nextGroupId = 100;
+  const sessionStorage = {};
+  const extId = "containers-as-tab-groups@hummusim";
   const browser = {
     storage: {
       local: {
@@ -93,6 +95,17 @@ function fixture({
         },
         async remove(key) {
           delete state.storage[key];
+        },
+      },
+      session: {
+        async get(key) {
+          return structuredClone({ [key]: sessionStorage[key] });
+        },
+        async set(value) {
+          Object.assign(sessionStorage, structuredClone(value));
+        },
+        async remove(key) {
+          delete sessionStorage[key];
         },
       },
     },
@@ -110,14 +123,39 @@ function fixture({
     },
     tabs: {
       async query(query) {
+        const focusedWin = state.windows.find((w) => w.focused) || state.windows[0];
         return state.tabs
-          .filter((tab) => Object.entries(query).every(([key, value]) => tab[key] === value))
-          .map((tab) => ({ ...tab }));
+          .filter((tab) =>
+            Object.entries(query).every(([key, value]) => {
+              if (key === "muted") return Boolean(tab.mutedInfo && tab.mutedInfo.muted) === value;
+              if (key === "lastFocusedWindow") {
+                return Boolean(focusedWin && tab.windowId === focusedWin.id) === value;
+              }
+              return tab[key] === value;
+            })
+          )
+          .map((tab) => structuredClone(tab));
       },
       async get(id) {
         const tab = state.tabs.find((item) => item.id === id);
         if (!tab) throw new Error("Missing tab");
-        return { ...tab };
+        return structuredClone(tab);
+      },
+      async update(id, changes) {
+        const tab = state.tabs.find((item) => item.id === id);
+        if (!tab) throw new Error("Missing tab");
+        if ("muted" in changes) {
+          tab.mutedInfo = {
+            muted: Boolean(changes.muted),
+            reason: "extension",
+            extensionId: extId,
+          };
+          if (hooks.onTabMuteChange) {
+            hooks.onTabMuteChange(tab, Boolean(changes.muted));
+          }
+        }
+        if ("active" in changes) tab.active = Boolean(changes.active);
+        return structuredClone(tab);
       },
       async group({ tabIds, groupId, createProperties }) {
         groupCalls.push({ tabIds: [...tabIds], groupId, createProperties });
@@ -171,9 +209,15 @@ function fixture({
       async getAll() {
         return state.windows.map((win) => ({ ...win }));
       },
+      async getLastFocused() {
+        const win = state.windows.find((w) => w.focused) || state.windows[0];
+        if (!win) throw new Error("No windows");
+        return { ...win };
+      },
       onRemoved: events.windowsOnRemoved,
     },
     runtime: {
+      id: extId,
       onInstalled: events.runtimeOnInstalled,
       onStartup: events.runtimeOnStartup,
       onMessage: events.runtimeOnMessage,
@@ -574,4 +618,51 @@ test("pinning or ungrouping an audible tab clears ♪ from its former group", as
   await f.flushTimers();
   assert.equal(f.groupFor(1).title, "Client-A");
   assert.equal(f.groupFor(3).title, "Client-B");
+});
+
+test("toggle-mute unmutes the previously muted background tab even when audible clears on mute", async () => {
+  const f = fixture({
+    tabs: [
+      { id: 1, cookieStoreId: A, active: true, audible: false, mutedInfo: { muted: false } },
+      { id: 2, cookieStoreId: B, active: false, audible: true, mutedInfo: { muted: false } },
+    ],
+    hooks: {
+      onTabMuteChange(tab, muted) {
+        // Firefox clears `audible` when a playing tab is muted.
+        tab.audible = !muted;
+      },
+    },
+  });
+  await f.run("toggleMuteOnAudibleTab()");
+  assert.equal(f.state.tabs.find((t) => t.id === 2).mutedInfo.muted, true);
+  assert.equal(f.state.tabs.find((t) => t.id === 1).mutedInfo.muted, false);
+
+  // Second press must unmute tab 2 rather than muting the active silent tab 1.
+  await f.run("toggleMuteOnAudibleTab()");
+  assert.equal(f.state.tabs.find((t) => t.id === 2).mutedInfo.muted, false);
+  assert.equal(f.state.tabs.find((t) => t.id === 1).mutedInfo.muted, false);
+});
+
+test("toggle-mute prioritizes an unmuted audible tab over an already-muted audible tab", async () => {
+  const f = fixture({
+    tabs: [
+      { id: 1, cookieStoreId: A, audible: true, mutedInfo: { muted: true } },
+      { id: 2, cookieStoreId: B, audible: true, mutedInfo: { muted: false } },
+    ],
+  });
+  await f.run("toggleMuteOnAudibleTab()");
+  assert.equal(f.state.tabs.find((t) => t.id === 1).mutedInfo.muted, true);
+  assert.equal(f.state.tabs.find((t) => t.id === 2).mutedInfo.muted, true);
+});
+
+test("toggle-mute falls back to the active tab when nothing is audible or extension-muted", async () => {
+  const f = fixture({
+    tabs: [
+      { id: 1, cookieStoreId: A, active: true, audible: false, mutedInfo: { muted: false } },
+      { id: 2, cookieStoreId: B, active: false, audible: false, mutedInfo: { muted: false } },
+    ],
+  });
+  await f.run("toggleMuteOnAudibleTab()");
+  assert.equal(f.state.tabs.find((t) => t.id === 1).mutedInfo.muted, true);
+  assert.equal(f.state.tabs.find((t) => t.id === 2).mutedInfo.muted, false);
 });
